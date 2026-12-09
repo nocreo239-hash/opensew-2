@@ -35,7 +35,7 @@ SIDED = {"shoulder", "upper_arm", "lower_arm", "hand", "upper_leg", "lower_leg",
 _LOOKUP = {a: k for k, al in ALIASES.items() for a in al}
 
 _FINGER = re.compile(r"^(thumb|index|middle|ring|little|pinky|pinkie)"
-                     r"(proximal|intermediate|distal|metacarpal|[0-9])?$")
+                     r"(proximal|intermediate|distal|metacarpal|[0-9]+)?$")   # Left_Thumb_001 (The Beast)
 
 # helper, IK and secondary bones: never a body part even if the word matches
 _REJECT_TOKENS = {"ik", "fk", "mch", "org", "ctrl", "ctl", "pole", "target",

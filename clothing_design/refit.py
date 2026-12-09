@@ -54,7 +54,7 @@ CLIP_ROUNDS = 6                           # push out, then relax the push, this 
 CLIP_RELAX = 30                           # smoothing passes on the push each round
 LAYER_CLEARANCE = 0.002                   # an outer garment kept this far off the one under it
 HANDS = True                              # control points bone by bone on hands and fingers
-FEET = True                               # feet: True rings ankle -> ball -> toes, "axis" only along the foot (a heel key matched them), False none
+FEET = True                               # feet: True rings ankle -> ball -> toes, "axis" only along the foot (a heel key matched them), "auto" rings unless the foot changes size a lot, False none
 
 
 # ---------------------------------------------------------------- meshes
@@ -235,6 +235,28 @@ def _foot_axis(arm, hm, s, bvh):
     tip = sum(near, V()) / len(near)
     return head, ball, ball.lerp(tip, 0.85)
 
+
+FOOT_CHANGE = 1.6       # "auto": a foot measure (length, height, width) this many times
+                        # bigger or smaller leaves the rings for the axis
+
+
+
+def _foot_shape(f, bvh):
+    """(length, height at the ball, width at the ball) of a foot axis, cm."""
+    from mathutils import Vector as V
+    ankle, ball, tip = f
+    fwd = V((tip.x - ankle.x, tip.y - ankle.y, 0.0))
+    L = fwd.length
+    fwd.normalize()
+    side = V((-fwd.y, fwd.x, 0.0))
+    up = bvh.ray_cast(ball, V((0, 0, 1)), 0.3)[0]
+    dn = bvh.ray_cast(ball, V((0, 0, -1)), 0.3)[0]
+    l, r = bvh.ray_cast(ball, side, 0.3)[0], bvh.ray_cast(ball, -side, 0.3)[0]
+    H = (up.z - dn.z) if up is not None and dn is not None else 0
+    W = (l - r).length if l is not None and r is not None else 0
+    return tuple(round(100 * x, 1) for x in (L, H, W))
+
+
 def _foot_line(pr, s, fa, fb, bvhA, bvhB):
     """Points along ankle -> ball -> toes: the middle, and straight up and down
     to the skin (instep and sole) with the foot's shells outside."""
@@ -280,7 +302,17 @@ def pair_hands(pr, armA, armB, bvhA, bvhB):
         # the skin: toe bones point anywhere (Hanka's into the floor)
         if FEET and "foot" + s in hA and "foot" + s in hB:
             fa, fb = _foot_axis(armA, hA, s, bvhA), _foot_axis(armB, hB, s, bvhB)
-            if fa and fb and FEET == "axis":
+            mode = FEET
+            if fa and fb and FEET == "auto":
+                # a much bigger or smaller foot (Manuka's shoes on The Beast,
+                # length x2, height x3): rings bent the shoe lumpy round the
+                # new shape and the toes came out; the axis keeps it smooth
+                sa, sb = _foot_shape(fa, bvhA), _foot_shape(fb, bvhB)
+                k = max(max(b, 0.1) / max(a, 0.1) for a, b in zip(sa, sb))
+                k = max(k, max(max(a, 0.1) / max(b, 0.1) for a, b in zip(sa, sb)))
+                mode = "axis" if k > FOOT_CHANGE else True
+                print("[refit] foot%s %s -> %s cm (x%.1f): %s" % (s, sa, sb, k, "axis" if mode == "axis" else "rings"))
+            if fa and fb and mode == "axis":
                 # only the length of the foot and its sole and instep: a whole
                 # ring round feet of different shapes bent the shoe flat
                 n += _foot_line(pr, s, fa, fb, bvhA, bvhB)
