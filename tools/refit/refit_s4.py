@@ -374,7 +374,9 @@ def dangling(g):
     """Per vertex, whether its author hung it mostly from bones that are no
     part of the body (skirt and strap chains): what swings on its own must
     not take the weights of the leg it happens to hang beside."""
-    return [sum(w for b, w in ws.items() if b not in part_of_A) > 0.5 for ws in weight_table(g)]
+    # twist bones are the arm's, whatever the humanoid map leaves out
+    own = lambda b: b not in part_of_A and "twist" not in b.lower()
+    return [sum(w for b, w in ws.items() if own(b)) > 0.5 for ws in weight_table(g)]
 
 
 def islands_follow(ob, table, size=0.06, reach=0.03):
@@ -540,6 +542,157 @@ def weight_score(ob, ref, inner=()):
     return s, ["%s %.2f/%.2f" % (p, a, r) for p, a, r in zip(POSES, sc, ref)]
 
 
+COVER_POSES = ("caminar", "caminar2", "brazos_arriba", "sentado")
+
+
+def _outward(co, bvh):
+    """Per point, the direction away from the skin."""
+    d = np.zeros_like(co)
+    for i, p in enumerate(co):
+        l, n, _, _ = bvh.find_nearest(Vector(p))
+        v = Vector(p) - l
+        d[i] = (n if v.dot(n) < 0 or v.length < 1e-4 else v.normalized())
+    return d
+
+
+def _covered(outer_co, outer, inner_co, dirs, only=None):
+    """For each vertex of the garment beneath: 1 the outer one lies over it,
+    -1 it has come out through it, 0 neither; with the depth and the outer's
+    triangle where it came out."""
+    b = garment_bvh(outer_co, outer)
+    st, dep, tri = np.zeros(len(inner_co), int), np.zeros(len(inner_co)), -np.ones(len(inner_co), int)
+    for i in (range(len(inner_co)) if only is None else only):
+        p, d = Vector(inner_co[i]), Vector(dirs[i])
+        if b.ray_cast(p + d * 1e-4, d, 0.12)[0] is not None:
+            st[i] = 1
+            continue
+        h = b.ray_cast(p - d * 1e-4, -d, 0.10)
+        if h[0] is not None:
+            st[i], tri[i], dep[i] = -1, h[2], h[3]
+    return st, dep, tri
+
+
+def unpoke(ob, inner, rounds=16, spread=0.05, most=0.04):
+    """A little more room in the garment where the ones beneath come out
+    through it in a pose: the push each place needs there is taken back to
+    the rest shape and spread over the cloth round it. (Weights could not do
+    it: in the armpit of a coat the ribs and the arm ask the same cloth to go
+    opposite ways.) Keeps the best round that does not stretch the cloth more.
+    Returns (points out before, after, largest move)."""
+    from scipy.spatial import cKDTree
+    reset(dst_arm)
+    rest = np.asarray(REFIT.world_coords(ctx, ob), dtype=float)
+    bv0 = REFIT.body_bvh(ctx, dstB)
+
+    def points(x):
+        """Its vertices and the middle of its triangles."""
+        c = np.asarray(REFIT.world_coords(ctx, x))
+        x.data.calc_loop_triangles()
+        return np.vstack([c, [c[list(t.vertices)].mean(0) for t in x.data.loop_triangles]])
+
+    covered = []
+    for x in inner:
+        xc = points(x)
+        st, _, _ = _covered(rest, ob, xc, _outward(xc, bv0))
+        # not the legs under a skirt: it cannot be made wide enough for a step
+        leg = np.array([sum(w for b, w in ws.items() if b in LEG_BONES) > 0.2 for ws in weight_table(x)])
+        leg = np.r_[leg, [any(leg[v] for v in t.vertices) for t in x.data.loop_triangles]]
+        covered.append(np.nonzero((st == 1) & ~leg)[0])
+    e = edges_of(ob)
+    tris = [tuple(t.vertices) for t in ob.data.loop_triangles]
+    table = weight_table(ob)
+    ids, _, nw = _welded(ob, rest)
+    mw, inv = dst_arm.matrix_world, np.array(ob.matrix_world.inverted())[:3, :3]
+    # how alike two places move: a push on the ribs must not drag the sleeve
+    # that lies beside them with the arms out
+    allb = sorted({k for ws in table for k in ws})
+    W = np.array([[ws.get(k, 0.0) for k in allb] for ws in table])
+    W /= np.maximum(np.linalg.norm(W, axis=1, keepdims=True), 1e-9)
+    used = sorted({k for ws in table for k in ws if dst_arm.pose.bones.get(k)})
+    keys = ob.data.shape_keys
+    blocks = list(keys.key_blocks) if keys else [None]
+    base = []
+    for kb in blocks:
+        a = np.empty(len(rest) * 3)
+        (kb.data if kb else ob.data.vertices).foreach_get("co", a)
+        base.append(a.reshape(-1, 3))
+
+    def move(d):
+        local = d @ inv.T
+        for kb, a in zip(blocks, base):
+            (kb.data if kb else ob.data.vertices).foreach_set("co", (a + local).ravel())
+        if keys:
+            ob.data.vertices.foreach_set("co", (base[0] + local).ravel())
+        ob.data.update()
+        ctx.view_layer.update()
+
+    total = np.zeros_like(rest)
+    best = first = limit = None
+    for r in range(rounds + 1):
+        move(total)
+        reset(dst_arm)
+        now = rest + total
+        l0 = np.linalg.norm(now[e[:, 0]] - now[e[:, 1]], axis=1)
+        keep = l0 >= 1e-3
+        need, n_out, p99, mx = np.zeros_like(rest), 0, 1.0, 1.0
+        for pn in COVER_POSES:
+            pose(dst_arm, hmB, mB, pn)
+            bv = REFIT.body_bvh(ctx, dstB)
+            oc = np.asarray(REFIT.world_coords(ctx, ob))
+            sr = (np.linalg.norm(oc[e[:, 0]] - oc[e[:, 1]], axis=1) / np.maximum(l0, 1e-6))[keep]
+            p99, mx = max(p99, float(np.percentile(sr, 99))), max(mx, float(sr.max()))
+            R = {k: np.array((mw @ dst_arm.pose.bones[k].matrix @ dst_arm.pose.bones[k].bone.matrix_local.inverted()
+                              @ mw.inverted()).to_3x3()) for k in used}
+            for x, cov in zip(inner, covered):
+                xc = points(x)
+                dirs = _outward(xc, bv)
+                st, dep, tri = _covered(oc, ob, xc, dirs, cov)
+                for i in np.nonzero(st == -1)[0]:
+                    # deep in the armpit nobody sees it
+                    if bv.ray_cast(Vector(xc[i]) + Vector(dirs[i]) * 0.01, Vector(dirs[i]), 0.4)[0] is not None:
+                        continue
+                    n_out += 1
+                    for v in tris[tri[i]]:
+                        B = sum(w * R[k] for k, w in table[v].items() if k in R)
+                        if not isinstance(B, np.ndarray) or abs(np.linalg.det(B)) < 0.1:
+                            continue
+                        d = np.linalg.solve(B, dirs[i] * (dep[i] + 0.004))
+                        if d @ d > need[v] @ need[v]:
+                            need[v] = d
+        reset(dst_arm)
+        big = float(np.linalg.norm(total, axis=1).max())
+        if P.get("debug"):
+            print("UNP", r, n_out, "p99 %.2f max %.2f mueve %.1f cm" % (p99, mx, big * 100))
+        if first is None:
+            first, limit = n_out, (max(p99 + 0.05, 1.5), max(mx, 3.0))
+        if best is None or (n_out < best[0] and p99 <= limit[0] and mx <= limit[1]):
+            best = (n_out, total.copy(), big)
+        src = np.nonzero((need ** 2).sum(1))[0]
+        if not len(src) or first < 10:      # a point or two is not worth bending a buckle
+            break
+        dist, jj = cKDTree(rest[src]).query(rest, k=min(8, len(src)), distance_upper_bound=2.5 * spread)
+        dist, jj = dist.reshape(len(rest), -1), jj.reshape(len(rest), -1)
+        ok = np.isfinite(dist)
+        g = np.where(ok, np.exp(-0.5 * (np.where(ok, dist, 0) / spread) ** 2), 0.0)
+        g = g * np.einsum("ik,ijk->ij", W, W[src[np.where(ok, jj, 0)]])
+        add = np.einsum("ij,ijk->ik", g, need[src[np.where(ok, jj, 0)]]) / np.maximum(g.sum(1), 1e-9)[:, None]
+        total = total + 0.6 * add * g.max(1)[:, None]
+        # smooth over the cloth: a step between two places pushed apart is a crease
+        total = REFIT.relax_move(rest, rest + total, ob.data, 4) - rest
+        n = np.linalg.norm(total, axis=1)
+        total *= np.minimum(1.0, most / np.maximum(n, 1e-9))[:, None]
+        # the copies of a split vertex move together: seams stay shut
+        S, c = np.zeros((nw, 3)), np.zeros(nw)
+        np.add.at(S, ids, total)
+        np.add.at(c, ids, 1)
+        total = (S / c[:, None])[ids]
+    if best[0] > first * 0.5:       # centimetres of push for next to nothing: leave it as it was
+        best = (first, np.zeros_like(rest), 0.0)
+    move(best[1])
+    reset(dst_arm)
+    return first, best[0], best[2]
+
+
 for ob in made:
     gname = ob["cd_refit_from"]
     under = report["garments"][gname]["under"]
@@ -579,6 +732,10 @@ for ob in made:
     if inner:
         # (the layers beneath already have theirs: made runs inside out)
         extra["capa"] = layer_weights(ob, base, [x for x, _ in inner] + [dst_body])
+        # the author's skirt and straps, the layer's armpits: with its own
+        # weights The Beast's coat followed the arm there and the jacket,
+        # which follows the chest, came out through it
+        extra["capa_autor"] = layer_weights(ob, tables[gname]["author_suave"], [x for x, _ in inner] + [dst_body])
     dang = dangling(bpy.data.objects[gname])
     if sum(dang) > 0.05 * len(dang):
         log("  %s: %d of %d vertices hang from bones of their own" % (short(ob.name), sum(dang), len(dang)))
@@ -607,6 +764,9 @@ for ob in made:
     if inner:
         log("  cruces al caminar: " + "  ".join("%s %s" % (v, r[1][-1][6:]) for v, r in res.items()))
     set_weights(ob, tables[gname][best])
+    if inner:
+        n0, n1, big = unpoke(ob, [x for x, _ in inner])
+        log("  %s: the garments beneath come out through it at %d points of the poses -> %d (%.1f cm more room)" % (short(ob.name), n0, n1, big * 100))
     report["garments"][gname]["weights"] = best
     log("weights %s: %s -> %s" % (gname, "  ".join("%s %.2f" % (v, r[0]) for v, r in res.items()), best))
     log("   %s (refit/original)" % ", ".join(res[best][1]))
