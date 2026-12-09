@@ -433,7 +433,7 @@ namespace OpenSew.EditorTools
 
         static Transform root; static Animator anim; static SkinnedMeshRenderer cloth, bodyProxy;
         static string garment; static bool underbust;
-        static int phase; static double t0, lastSample; static int snapsDone;
+        static int phase, step; static double lastSample; static int snapsDone;
         static Transform[] poseBones; static Quaternion[] restLocal;
         static float downL, downR;
         static Vector3[] clothRest, bodyRest; static float[] dRest; static float restMax;
@@ -441,7 +441,7 @@ namespace OpenSew.EditorTools
         // worst values over the move
         static float wTightGrowP98, wTightGrowMax, wFar, wStretchP99, wStretchMax, wMove, wBodyMove;
         static int wNaN, samples, tightCount;
-        static string wFarAt, wStretchAt;
+        static string wFarAt, wStretchAt, wTightAt;
 
         static void Tick()
         {
@@ -451,22 +451,24 @@ namespace OpenSew.EditorTools
                 if (phase == 0)
                 {
                     if (frames == 24) Prep();
-                    else if (frames == 30) { Setup(); phase = cloth != null ? 1 : 9; t0 = EditorApplication.timeSinceStartup; lastSample = -1; snapsDone = 0; }
+                    else if (frames == 30) { Setup(); phase = cloth != null ? 1 : 9; step = 0; lastSample = -1; snapsDone = 0; }
                     return;
                 }
-                double t = EditorApplication.timeSinceStartup - t0;
+                // a fixed step, not the clock: in real time the coat, slow to
+                // measure, got 4 samples of the walk and the tie 25
+                double t = 0.05 * step++;
                 if (phase == 1)                    // walk, 2 s: two strides
                 {
                     if (t >= 2.0)
                     {
                         Pose(2.0, 0f); Sample("paso");
                         ReportMove("paso de caminar 2 s");
-                        phase = underbust ? 2 : 9; t0 = EditorApplication.timeSinceStartup; lastSample = -1; snapsDone = 0;
+                        phase = underbust ? 2 : 9; step = 0; lastSample = -1; snapsDone = 0;
                         ResetWorst();
                         return;
                     }
                     Pose(t, 0f);
-                    if (t - lastSample >= 0.08) { Sample("paso t=" + t.ToString("0.00")); lastSample = t; }
+                    if (t - lastSample >= 0.04) { Sample("paso t=" + t.ToString("0.00")); lastSample = t; }
                     if (snapsDone == 0 && t >= 0.25) { Snap("2_paso_a_lado", 90); Snap("2_paso_a_frente", 20); snapsDone = 1; }
                     if (snapsDone == 1 && t >= 0.75) { Snap("3_paso_b_lado", 90); Snap("3_paso_b_espalda", 200); snapsDone = 2; }
                 }
@@ -482,7 +484,7 @@ namespace OpenSew.EditorTools
                         return;
                     }
                     Pose(-1, up);
-                    if (t - lastSample >= 0.08) { Sample("brazos " + up.ToString("0") + "°"); lastSample = t; }
+                    if (t - lastSample >= 0.04) { Sample("brazos " + up.ToString("0") + "°"); lastSample = t; }
                 }
                 if (phase != 9) return;
             }
@@ -516,7 +518,8 @@ namespace OpenSew.EditorTools
             {
                 SessionState.SetBool(K + "ListedR", true);
                 foreach (var r in desc.GetComponentsInChildren<SkinnedMeshRenderer>(true))
-                    Log("  renderer " + r.name + " v" + (r.sharedMesh ? r.sharedMesh.vertexCount : 0) + " [" + string.Join(",", r.sharedMaterials.Where(m => m).Select(m => m.name)) + "]" + (Hidden(r.name) ? " (se oculta)" : ""));
+                    Log("  renderer " + r.name + " v" + (r.sharedMesh ? r.sharedMesh.vertexCount : 0) + " [" + string.Join(",", r.sharedMaterials.Where(m => m).Select(m => m.name)) + "]" + (Hidden(r.name) ? " (se oculta)" : "")
+                        + (r.sharedMesh ? " keys: " + string.Join(", ", Enumerable.Range(0, r.sharedMesh.blendShapeCount).Where(k => r.GetBlendShapeWeight(k) > 0.5f).Select(k => r.sharedMesh.GetBlendShapeName(k) + " " + r.GetBlendShapeWeight(k).ToString("0"))) : ""));
             }
             foreach (var r in desc.GetComponentsInChildren<SkinnedMeshRenderer>(true))
             {
@@ -527,6 +530,78 @@ namespace OpenSew.EditorTools
                         if (r.sharedMesh.GetBlendShapeName(k).StartsWith("Shrink", StringComparison.OrdinalIgnoreCase))
                             r.SetBlendShapeWeight(k, 0f);
             }
+            BindPose(desc.transform);
+            WholeSkin(desc.transform);
+        }
+
+        /// <summary>Poiyomi's UDIM discard off: The Beast's material throws away
+        /// the skin under its own clothes, and with them hidden he had no legs.</summary>
+        static void WholeSkin(Transform avatar)
+        {
+            int n = 0;
+            foreach (var r in avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            {
+                if (r.name.StartsWith("Refit_")) continue;
+                // what the animator animated stays in the property block after
+                // it is off, and wins over the material
+                if (r.HasPropertyBlock())
+                {
+                    r.SetPropertyBlock(null);
+                    for (int i = 0; i < r.sharedMaterials.Length; i++) r.SetPropertyBlock(null, i);
+                }
+                var mats = r.materials;
+                foreach (var mat in mats)
+                {
+                    if (!mat) continue;
+                    var sh = mat.shader;
+                    for (int i = 0; i < sh.GetPropertyCount(); i++)
+                    {
+                        var p = sh.GetPropertyName(i);
+                        if (!p.StartsWith("_UDIMDiscardRow") || mat.GetFloat(p) == 0f) continue;
+                        mat.SetFloat(p, 0f); n++;
+                    }
+                }
+            }
+            if (n > 0) Log("  el material del avatar descartaba piel en " + n + " zonas UDIM: se muestran para la prueba");
+        }
+
+        /// <summary>The skeleton back in the body's bind pose, the pose the
+        /// garment was refitted in: The Beast's scene animator left him
+        /// crouched (thighs 26° forward, knees 55°) and the walk started from
+        /// there, thighs pressed into the coat.</summary>
+        static void BindPose(Transform avatar)
+        {
+            var body = avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true)
+                .Where(r => r.sharedMesh && r.bones != null && r.bones.Length > 0 && r.sharedMesh.bindposes.Length == r.bones.Length)
+                .OrderByDescending(r => r.name.ToLowerInvariant().Contains("body") ? 1 : 0).ThenByDescending(r => r.bones.Length).FirstOrDefault();
+            if (body == null) return;
+            var bp = body.sharedMesh.bindposes;
+            var m = body.transform.localToWorldMatrix;
+            var order = Enumerable.Range(0, bp.Length).Where(i => body.bones[i])
+                .OrderBy(i => { int d = 0; for (var p = body.bones[i]; p; p = p.parent) d++; return d; });
+            int n = 0;
+            foreach (int i in order)
+            {
+                // rotations only: the bones keep their places and the avatar
+                // its proportions
+                body.bones[i].rotation = (m * bp[i].inverse).rotation;
+                n++;
+            }
+            // and the whole of it back where it was bound: its animator had
+            // left the hips lower than that
+            var an = avatar.GetComponent<Animator>();
+            var hip = an && an.isHuman ? an.GetBoneTransform(HumanBodyBones.Hips) : null;
+            int hi = hip ? Array.IndexOf(body.bones, hip) : -1;
+            if (hi >= 0)
+            {
+                Vector3 goal = (m * bp[hi].inverse).GetColumn(3);
+                Log("  cadera a " + Cm(Vector3.Distance(hip.position, goal)) + " de su sitio: se recoloca");
+                hip.position = goal;
+            }
+            float off = order.Max(i => Vector3.Distance(body.bones[i].position, (m * bp[i].inverse).GetColumn(3)));
+            Log("  esqueleto en la pose de enlace del cuerpo (" + n + " huesos de " + body.name + "; solo giros, a " + Cm(off) + " como mucho de su sitio; peores: "
+                + string.Join(", ", order.OrderByDescending(i => Vector3.Distance(body.bones[i].position, (m * bp[i].inverse).GetColumn(3))).Take(5)
+                    .Select(i => body.bones[i].name + " " + Cm(Vector3.Distance(body.bones[i].position, (m * bp[i].inverse).GetColumn(3))))) + ")");
         }
 
         static void Setup()
@@ -539,12 +614,7 @@ namespace OpenSew.EditorTools
             if (desc == null) return;
             root = desc.transform; anim = root.GetComponent<Animator>();
             int verts = SessionState.GetInt(K + "Verts", -1);
-            if (SessionState.GetBool(K + "ListedR", false) == false)
-            {
-                SessionState.SetBool(K + "ListedR", true);
-                foreach (var r in desc.GetComponentsInChildren<SkinnedMeshRenderer>(true))
-                    Log("  renderer " + r.name + " v" + (r.sharedMesh ? r.sharedMesh.vertexCount : 0) + " [" + string.Join(",", r.sharedMaterials.Where(m => m).Select(m => m.name)) + "]" + (Hidden(r.name) ? " (se oculta)" : ""));
-            }
+
             cloth = root.GetComponentsInChildren<SkinnedMeshRenderer>(true).FirstOrDefault(r => r.sharedMesh && r.sharedMesh.vertexCount == verts);
             Check(cloth != null, "prenda presente en Play");
             if (cloth == null) return;
@@ -591,6 +661,10 @@ namespace OpenSew.EditorTools
             Check(poseBones.All(b => b != null), "huesos de piernas y brazos en el Animator");
             if (poseBones.Any(b => b == null)) { cloth = null; return; }
             restLocal = poseBones.Select(b => b.localRotation).ToArray();
+            {   // the avatar's own stance in its scene (The Beast: not the bind pose)
+                Func<Transform, Transform, string> ang = (a, b2) => { var d = (b2.position - a.position).normalized; return "lado " + (Mathf.Asin(Vector3.Dot(d, root.right)) * Mathf.Rad2Deg).ToString("0") + "°, delante " + (Mathf.Asin(Vector3.Dot(d, root.forward)) * Mathf.Rad2Deg).ToString("0") + "°"; };
+                Log("  piernas en reposo: izq " + ang(poseBones[0], poseBones[2]) + "; der " + ang(poseBones[1], poseBones[3]) + "; rodillas izq " + ang(poseBones[2], anim.GetBoneTransform(HumanBodyBones.LeftFoot)) + "; der " + ang(poseBones[3], anim.GetBoneTransform(HumanBodyBones.RightFoot)));
+            }
             downL = ArmDown(poseBones[4], poseBones[6]);
             downR = ArmDown(poseBones[5], poseBones[7]);
             Log("  brazos en reposo a " + (60f - downL).ToString("0") + "° / " + (60f - downR).ToString("0")
@@ -599,7 +673,7 @@ namespace OpenSew.EditorTools
             // rest: cloth, body, the distance of each cloth vertex to the skin
             clothRest = BakeWorld(cloth);
             bodyRest = BakeWorld(bodyProxy);
-            var grid = new Grid(bodyRest);
+            var grid = new Grid(bodyRest, bodyProxy.sharedMesh.triangles);
             dRest = clothRest.Select(p => grid.Nearest(p)).ToArray();
             restMax = dRest.Where(d => !float.IsInfinity(d)).DefaultIfEmpty(0f).Max();
             tightCount = dRest.Count(d => d <= 0.025f);
@@ -702,7 +776,7 @@ namespace OpenSew.EditorTools
         static void ResetWorst()
         {
             wTightGrowP98 = wTightGrowMax = wFar = wMove = wBodyMove = 0f; wStretchP99 = wStretchMax = 1f;
-            wNaN = 0; samples = 0; wFarAt = wStretchAt = "";
+            wNaN = 0; samples = 0; wFarAt = wStretchAt = wTightAt = "";
         }
 
         static void Sample(string when)
@@ -712,20 +786,40 @@ namespace OpenSew.EditorTools
             samples++;
             int nan = c.Count(p => float.IsNaN(p.x) || float.IsNaN(p.y) || float.IsNaN(p.z) || float.IsInfinity(p.x) || float.IsInfinity(p.y) || float.IsInfinity(p.z));
             wNaN = Math.Max(wNaN, nan);
-            var grid = new Grid(b);
-            var grow = new List<float>(tightCount);
+            var grid = new Grid(b, bodyProxy.sharedMesh.triangles);
+            var grow = new List<float>(tightCount); var lifted = new List<int>();
             float far = 0f, move = 0f, bmove = 0f;
             for (int i = 0; i < c.Length; i++)
             {
                 float d = grid.Nearest(c[i]);
                 if (d > far) far = d;
-                if (dRest[i] <= 0.025f) grow.Add(d - dRest[i]);
+                if (dRest[i] <= 0.025f) { grow.Add(d - dRest[i]); if (d - dRest[i] > 0.03f) lifted.Add(i); }
                 move = Mathf.Max(move, (c[i] - clothRest[i]).magnitude);
             }
             for (int i = 0; i < b.Length; i++) bmove = Mathf.Max(bmove, (b[i] - bodyRest[i]).magnitude);
             if (grow.Count > 0)
             {
                 grow.Sort();
+                float p98 = grow[(int)(0.98f * (grow.Count - 1))];
+                if (p98 > wTightGrowP98 && lifted.Count > 0)
+                {
+                    // where: the bones the lifted vertices hang from most
+                    var bw = cloth.sharedMesh.boneWeights; var bones = cloth.bones;
+                    wTightAt = when + "; " + string.Join(", ", lifted.Where(i => i < bw.Length)
+                        .GroupBy(i => bw[i].boneIndex0 < bones.Length && bones[bw[i].boneIndex0] ? bones[bw[i].boneIndex0].name : "?")
+                        .OrderByDescending(g => g.Count()).Take(3).Select(g => g.Key + " " + g.Count()));
+                    // the three worst: the cloth's bones against the skin's nearest
+                    var bbw = bodyProxy.sharedMesh.boneWeights; var bb = bodyProxy.bones;
+                    Func<BoneWeight, Transform[], string> two = (w, bs) =>
+                        (w.boneIndex0 < bs.Length && bs[w.boneIndex0] ? bs[w.boneIndex0].name : "?") + " " + w.weight0.ToString("0.00") + "/"
+                        + (w.boneIndex1 < bs.Length && bs[w.boneIndex1] ? bs[w.boneIndex1].name : "?") + " " + w.weight1.ToString("0.00");
+                    foreach (int i in lifted.OrderByDescending(i => grid.Nearest(c[i]) - dRest[i]).Take(3))
+                    {
+                        int nb = 0; float nd = float.PositiveInfinity;
+                        for (int j = 0; j < b.Length; j++) { float dd = (b[j] - c[i]).sqrMagnitude; if (dd < nd) { nd = dd; nb = j; } }
+                        wTightAt += " | tela " + (i < bw.Length ? two(bw[i], bones) : "?") + " / piel " + (nb < bbw.Length ? two(bbw[nb], bb) : "?");
+                    }
+                }
                 wTightGrowP98 = Mathf.Max(wTightGrowP98, grow[(int)(0.98f * (grow.Count - 1))]);
                 wTightGrowMax = Mathf.Max(wTightGrowMax, grow[grow.Count - 1]);
             }
@@ -755,7 +849,7 @@ namespace OpenSew.EditorTools
             if (tightCount >= 20)
                 Check(wTightGrowP98 <= 0.03f && wTightGrowMax <= 0.10f,
                       "la tela pegada sigue al cuerpo: " + tightCount + " vértices, se separan hasta " + Cm(wTightGrowP98)
-                      + " (p98) y " + Cm(wTightGrowMax) + " (máx); límites 3 y 10 cm");
+                      + " (p98) y " + Cm(wTightGrowMax) + " (máx); límites 3 y 10 cm" + (wTightAt != "" ? " [" + wTightAt + "]" : ""));
             else Log("  --   menos de 20 vértices pegados al cuerpo: sin prueba de seguir a la piel");
             // nothing flies off
             float lim = Mathf.Max(0.20f, restMax + 0.10f);
@@ -777,15 +871,32 @@ namespace OpenSew.EditorTools
             static long Key(int x, int y, int z) => ((long)(x + 4096) << 26) | ((long)(y + 4096) << 13) | (long)(z + 4096);
             static int C(float v) => Mathf.FloorToInt(v / Cell);
 
-            public Grid(Vector3[] pts)
+            public Grid(Vector3[] pts, int[] tris = null)
             {
-                foreach (var p in pts)
-                {
-                    if (float.IsNaN(p.x) || float.IsInfinity(p.x) || float.IsNaN(p.y) || float.IsNaN(p.z)) continue;
-                    long k = Key(C(p.x), C(p.y), C(p.z));
-                    if (!cells.TryGetValue(k, out var l)) cells[k] = l = new List<Vector3>();
-                    l.Add(p);
-                }
+                foreach (var p in pts) Add(p);
+                // points over each triangle too: on a big body with 2-3 cm
+                // edges (The Beast) the nearest vertex jumps by centimetres
+                // as the skin slides under the cloth, though the cloth stays on it
+                if (tris != null)
+                    for (int t = 0; t + 2 < tris.Length; t += 3)
+                    {
+                        Vector3 a = pts[tris[t]], b = pts[tris[t + 1]], c = pts[tris[t + 2]];
+                        for (int i = 0; i <= 3; i++)
+                            for (int j = 0; i + j <= 3; j++)
+                            {
+                                int k = 3 - i - j;
+                                if (i == 3 || j == 3 || k == 3) continue;   // the corners are in already
+                                Add((a * i + b * j + c * k) / 3f);
+                            }
+                    }
+            }
+
+            void Add(Vector3 p)
+            {
+                if (float.IsNaN(p.x) || float.IsInfinity(p.x) || float.IsNaN(p.y) || float.IsNaN(p.z)) return;
+                long k = Key(C(p.x), C(p.y), C(p.z));
+                if (!cells.TryGetValue(k, out var l)) cells[k] = l = new List<Vector3>();
+                l.Add(p);
             }
 
             public float Nearest(Vector3 p)
