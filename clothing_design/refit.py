@@ -54,7 +54,7 @@ CLIP_ROUNDS = 6                           # push out, then relax the push, this 
 CLIP_RELAX = 30                           # smoothing passes on the push each round
 LAYER_CLEARANCE = 0.002                   # an outer garment kept this far off the one under it
 HANDS = True                              # control points bone by bone on hands and fingers
-FEET = True                               # and on the feet, ankle to ball to toes (off once a heel key matched them)
+FEET = True                               # feet: True rings ankle -> ball -> toes, "axis" only along the foot (a heel key matched them), False none
 
 
 # ---------------------------------------------------------------- meshes
@@ -235,6 +235,30 @@ def _foot_axis(arm, hm, s, bvh):
     tip = sum(near, V()) / len(near)
     return head, ball, ball.lerp(tip, 0.85)
 
+def _foot_line(pr, s, fa, fb, bvhA, bvhB):
+    """Points along ankle -> ball -> toes: the middle, and straight up and down
+    to the skin (instep and sole) with the foot's shells outside."""
+    from mathutils import Vector as V
+    n = 0
+    for (a0, a1), (b0, b1), ts, part in (((fa[0], fa[1]), (fb[0], fb[1]), (0.4, 0.7, 1.0), "foot" + s),
+                                         ((fa[1], fa[2]), (fb[1], fb[2]), (0.35, 0.7, 1.0), "toes" + s)):
+        for t in ts:
+            ca, cb = a0.lerp(a1, t), b0.lerp(b1, t)
+            if not (is_inside(ca, bvhA) and is_inside(cb, bvhB)):
+                continue
+            pr.next_ring()
+            pr.add(ca, cb, part, -1.0)
+            for d in (V((0, 0, 1)), V((0, 0, -1))):
+                ha, hb = bvhA.ray_cast(ca, d, 0.1)[0], bvhB.ray_cast(cb, d, 0.1)[0]
+                if ha is None or hb is None:
+                    continue
+                pr.next_ring()
+                for sh in FOOT_SHELLS:
+                    pr.add(ha + d * sh, hb + d * sh, part, sh)
+            n += 1
+    return n
+
+
 def pair_hands(pr, armA, armB, bvhA, bvhB):
     """Hands and fingers: rings round each bone of the hand and every finger,
     bone to bone, sized from the real skin (the arm's rings stop at the wrist
@@ -256,7 +280,11 @@ def pair_hands(pr, armA, armB, bvhA, bvhB):
         # the skin: toe bones point anywhere (Hanka's into the floor)
         if FEET and "foot" + s in hA and "foot" + s in hB:
             fa, fb = _foot_axis(armA, hA, s, bvhA), _foot_axis(armB, hB, s, bvhB)
-            if fa and fb:
+            if fa and fb and FEET == "axis":
+                # only the length of the foot and its sole and instep: a whole
+                # ring round feet of different shapes bent the shoe flat
+                n += _foot_line(pr, s, fa, fb, bvhA, bvhB)
+            elif fa and fb:
                 segs.append(("foot" + s, (fa[0], fa[1]), (fb[0], fb[1]), (0.15, 0.35, 0.55, 0.75, 0.95)))
                 segs.append(("toes" + s, (fa[1], fa[2]), (fb[1], fb[2]), (0.25, 0.5, 0.75, 1.0)))
         for part, pa, pb, ts in segs:

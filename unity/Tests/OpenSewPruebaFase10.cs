@@ -720,7 +720,9 @@ namespace OpenSew.EditorTools
             if (far > wFar) { wFar = far; wFarAt = when; }
             var st = new float[edgeA.Length];
             for (int k = 0; k < st.Length; k++)
-                st[k] = edgeLen[k] > 1e-5f ? (c[edgeA[k]] - c[edgeB[k]]).magnitude / edgeLen[k] : 1f;
+                // edges under 1 mm (stitching detail of the author's mesh) give huge ratios
+                    // for a sub-millimetre move: left out
+                    st[k] = edgeLen[k] > 1e-3f ? (c[edgeA[k]] - c[edgeB[k]]).magnitude / edgeLen[k] : 1f;
             Array.Sort(st);
             if (st.Length > 0)
             {

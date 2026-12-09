@@ -71,7 +71,7 @@ REFIT.HANDS = P.get("hands", True)
 body_shapes, liftA, liftB = REFIT.match_heels(ctx, src_body, dst_body, src_objs, dst_objs, log=log) if P.get("heels", True) else ({}, None, None)
 # a heel key put both feet in the same pose: rings along feet of different
 # shapes (Hanka's long foot on tiptoe) then bent the shoe flat and tore the stocking
-REFIT.FEET = P.get("feet", not body_shapes)
+REFIT.FEET = P.get("feet", "axis" if body_shapes else True)
 
 field, info = REFIT.build_field(ctx, src_body, dst_body, hide_a=src_objs, hide_b=dst_objs, log=log)
 mA, mB, bvhA, bvhB = info["mA"], info["mB"], info["bvhA"], info["bvhB"]
@@ -120,6 +120,33 @@ def part_of(n):
         b = b.parent if b is not None else None
         n = b.name if b is not None else None
     return None
+
+
+def smooth_weights(ob, table, iters=6, a=0.5, keep=4):
+    """The table smoothed along the garment's edges: a triangle whose corners
+    hang from different legs (the crotch of shorts with transferred weights)
+    stretched 40x when walking."""
+    names = sorted({n for ws in table for n in ws})
+    col = {n: i for i, n in enumerate(names)}
+    W = np.zeros((len(table), len(names)))
+    for i, ws in enumerate(table):
+        for n, w in ws.items():
+            W[i, col[n]] = w
+    e = edges_of(ob)
+    deg = np.bincount(e.ravel(), minlength=len(W)).astype(float)
+    for _ in range(iters):
+        acc = np.zeros_like(W)
+        np.add.at(acc, e[:, 0], W[e[:, 1]])
+        np.add.at(acc, e[:, 1], W[e[:, 0]])
+        has = deg > 0
+        W[has] = (1 - a) * W[has] + a * acc[has] / deg[has, None]
+    out = []
+    for row in W:
+        top = np.argsort(row)[::-1][:keep]
+        top = [k for k in top if row[k] > 1e-3]
+        s = sum(row[k] for k in top) or 1.0
+        out.append({names[k]: float(row[k] / s) for k in top})
+    return out
 
 
 def remap_weights(orig, robust):
@@ -262,7 +289,11 @@ for g in order:
     ok, msg = SIM.bind_to_armature(ctx, ob, dst_body, 'ROBUST')
     robust = weight_table(ob)
     table, unm = remap_weights(orig, robust)
-    tables[gname] = {"robust": robust, "author": table}
+    tables[gname] = {"robust": robust, "author": table,
+                     "robust_suave": smooth_weights(ob, robust), "author_suave": smooth_weights(ob, table),
+                     # the author's weights walk better, the transferred ones sit better
+                     "mezcla": smooth_weights(ob, [{n: 0.5 * a.get(n, 0.0) + 0.5 * r.get(n, 0.0) for n in set(a) | set(r)}
+                                                  for a, r in zip(table, robust)], iters=3)}
     log("  bind: %s; %d verts with no humanoid bone above theirs; keys after bind %d (%.1fs)" % (
         msg, unm, len(ob.data.shape_keys.key_blocks) - 1 if ob.data.shape_keys else 0, time.perf_counter() - t))
     rep.update(bind=msg, unmapped=unm, under=under_src)
@@ -287,11 +318,12 @@ def weight_score(ob):
     for pn in ("caminar", "brazos_arriba", "sentado"):
         pose(dst_arm, hmB, mB, pn)
         c = REFIT.world_coords(ctx, ob)
-        st = np.linalg.norm(c[e[:, 0]] - c[e[:, 1]], axis=1) / np.maximum(L0, 1e-6)
+        st = (np.linalg.norm(c[e[:, 0]] - c[e[:, 1]], axis=1) / np.maximum(L0, 1e-6))[L0 >= 1e-3]   # not sub-mm stitching
         bvh = REFIT.body_bvh(ctx, dstB)
         idx = np.linspace(0, len(c) - 1, min(len(c), 800)).astype(int)
         ins = REFIT.inside_count(c[idx], bvh) / len(idx)
-        sc = (np.percentile(st, 99) - 1) + 0.02 * min(st.max(), 30) + 3 * ins
+        # the worst edges count too: Unity's test fails a garment at 3x
+        sc = (np.percentile(st, 99) - 1) + 0.02 * min(st.max(), 30) + 20 * float((st > 2.5).mean()) + 3 * ins
         parts.append("%s %.2f" % (pn, sc))
         s += sc
     reset(dst_arm)
@@ -359,7 +391,7 @@ def stats(objs, body_objs, rest, pairs):
         co = cos[o.name]
         e, L0 = rest[o.name]
         L = np.linalg.norm(co[e[:, 0]] - co[e[:, 1]], axis=1)
-        st = L / np.maximum(L0, 1e-6)
+        st = (L / np.maximum(L0, 1e-6))[L0 >= 1e-3]
         out[o.name] = {"inside": REFIT.inside_count(co, bvh), "n": len(co),
                        "p99": float(np.percentile(st, 99)), "max": float(st.max())}
     for inner, outer in pairs:
