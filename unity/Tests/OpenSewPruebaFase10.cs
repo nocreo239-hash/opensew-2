@@ -70,6 +70,8 @@ namespace OpenSew.EditorTools
         static OpenSewPruebaFase10()
         {
             EditorApplication.playModeStateChanged += OnPlay;
+            EditorApplication.update -= Watchdog;
+            EditorApplication.update += Watchdog;
             int s = Step;
             if (SessionState.GetInt(K + "Pending", 0) == 1)   // reloaded while settling
             {
@@ -95,6 +97,20 @@ namespace OpenSew.EditorTools
                 EditorApplication.update -= WaitImport;
                 EditorApplication.update += WaitImport;
             }
+        }
+
+        // back in edit mode with the next garment due and nothing started it:
+        // seen when leaving Play reloads the scene backup (NDMF preview of an MA
+        // Shape Changer) and the EnteredEditMode delayCall is lost
+        static double due;
+        static void Watchdog()
+        {
+            if (Step != 3 || EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling || EditorApplication.isUpdating) { due = 0; return; }
+            double now = EditorApplication.timeSinceStartup;
+            if (due == 0) { due = now; return; }
+            if (now - due < 3.0) return;
+            due = 0;
+            Next();
         }
 
         static void Log(string s)
@@ -351,7 +367,12 @@ namespace OpenSew.EditorTools
                 var cutGo = outfit.transform.Find("OpenSew_OcultarCuerpo");
                 var cutter = cutGo ? cutGo.GetComponents<Component>().FirstOrDefault(c => c != null && c.GetType().Name == "ModularAvatarMeshCutter") : null;
                 int filters = cutGo ? cutGo.GetComponents<Component>().Count(c => c != null && c.GetType().Name == "VertexFilterByMaskComponent") : 0;
-                Check(cutter != null && filters > 0, "MA Mesh Cutter con " + filters + " máscara(s) en la prenda");
+                // a garment that covers no skin (a ring, a tie) exports no mask
+                string metaPath = Path.ChangeExtension(path, null) + ".opensew.json";
+                bool wantCut = File.Exists(metaPath) && File.ReadAllText(metaPath).Contains("\"file\"");
+                if (wantCut || cutter != null) Check(cutter != null && filters > 0, "MA Mesh Cutter con " + filters + " máscara(s) en la prenda");
+                else Log("  sin máscara del cuerpo: la prenda no tapa piel (no hace falta Mesh Cutter)");
+                SessionState.SetInt(K + "WantCut", wantCut || cutter != null ? 1 : 0);
                 string refPath = "";
                 if (cutter != null)
                 {
@@ -360,11 +381,20 @@ namespace OpenSew.EditorTools
                 }
                 var bodyT = refPath != "" ? avatar.transform.Find(refPath) : null;
                 var bodyR = bodyT ? bodyT.GetComponent<SkinnedMeshRenderer>() : null;
-                Check(bodyR != null, "el cutter apunta al cuerpo: " + refPath);
+                if (cutter != null) Check(bodyR != null, "el cutter apunta al cuerpo: " + refPath);
+                // no cutter: the body named in the .opensew.json, else one named
+                // like a body, else the biggest
+                string metaBody = null;
+                if (File.Exists(metaPath))
+                {
+                    var mm = System.Text.RegularExpressions.Regex.Match(File.ReadAllText(metaPath), "\"body\"\\s*:\\s*\"([^\"]+)\"");
+                    if (mm.Success) metaBody = mm.Groups[1].Value;
+                }
                 if (bodyR == null)
                     bodyR = avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true)
                         .Where(r => r.sharedMesh && !r.transform.IsChildOf(outfit.transform))
-                        .OrderByDescending(r => r.sharedMesh.vertexCount).First();
+                        .OrderByDescending(r => r.name == metaBody ? 2 : r.name.ToLowerInvariant().Contains("body") ? 1 : 0)
+                        .ThenByDescending(r => r.sharedMesh.vertexCount).First();
                 // what Play needs to rebuild the whole body (Mesh Cutter takes the skin
                 // under the garment away there): the mesh asset and its bones by path
                 SessionState.SetString(K + "Body", bodyR.name);
@@ -531,7 +561,8 @@ namespace OpenSew.EditorTools
                 }
                 UnityEngine.Object.Destroy(bm);
             }
-            Check(body != null && (after < before || hidden > 0),
+            if (SessionState.GetInt(K + "WantCut", 1) == 0) Log("  cuerpo entero: " + before + " triángulos (sin Mesh Cutter)");
+            else Check(body != null && (after < before || hidden > 0),
                   "Mesh Cutter quitó piel bajo la prenda: cuerpo " + before + " -> " + after + " triángulos, " + hidden + " ocultos");
 
             bodyProxy = BuildBodyProxy(body);

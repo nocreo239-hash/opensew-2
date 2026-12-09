@@ -54,6 +54,7 @@ CLIP_ROUNDS = 6                           # push out, then relax the push, this 
 CLIP_RELAX = 30                           # smoothing passes on the push each round
 LAYER_CLEARANCE = 0.002                   # an outer garment kept this far off the one under it
 HANDS = True                              # control points bone by bone on hands and fingers
+FEET = True                               # and on the feet, ankle to ball to toes (off once a heel key matched them)
 
 
 # ---------------------------------------------------------------- meshes
@@ -185,11 +186,14 @@ def _up_frame(axis):
 
 
 def _foot_axis(arm, hm, s, bvh):
-    """(ankle, tip of the foot) on the skin, or None."""
+    """(ankle, ball, tip of the toes) on the skin, or None. Two pieces: a heel
+    shape key bends the toes down at the ball (Hanka's HighHeel), and one
+    straight axis left them under the sole of the stocking and shoe."""
     from mathutils import Vector as V
     pb = hm["foot" + s]
     head, tail, _, _ = _bone_frame(arm, pb)
     toe = hm.get("toe" + s)
+    ball = _bone_frame(arm, toe)[0] if toe is not None else tail
     end = _bone_frame(arm, toe)[1] if toe is not None else tail
     fwd = V((end.x - head.x, end.y - head.y, 0.0))
     if fwd.length < 1e-4:
@@ -199,13 +203,37 @@ def _foot_axis(arm, hm, s, bvh):
     if hit[0] is None:
         return None
     ground = hit[0].z
-    h = ground + 0.3 * (head.z - ground)
-    start = V((head.x, head.y, h)) + fwd * 0.5
-    tip = bvh.ray_cast(start, -fwd, 0.6)[0]
-    if tip is None:
+    if not is_inside(ball, bvh):
+        # the joint off the skin: the ball halfway up the foot, below the bone
+        b = bvh.ray_cast(V((ball.x, ball.y, head.z)), V((0, 0, -1)), 1.0)[0]
+        if b is None:
+            return None
+        g2 = bvh.ray_cast(V((ball.x, ball.y, b.z - 0.002)), V((0, 0, -1)), 0.3)[0]
+        ball = V((ball.x, ball.y, (b.z + g2.z) / 2 if g2 is not None else b.z - 0.015))
+        if not is_inside(ball, bvh):
+            return None
+    # the toes: rays from in front, back along the foot, over the width of
+    # the foot and from the ground to above the ball; the middle of the front
+    # most hits is the tip, wherever the toes bend
+    # (the sole under the ball: with a heel key the heel is off the ground,
+    # above the ball)
+    under = bvh.ray_cast(ball, V((0, 0, -1)), 0.3)[0]
+    lo = min(ground, under.z) if under is not None else min(ground, ball.z - 0.02)
+    side = V((-fwd.y, fwd.x, 0.0))
+    hits = []
+    for i in range(-4, 5):
+        for j in range(0, 9):
+            o = ball + side * (0.01 * i) + fwd * 0.3
+            o.z = lo + 0.003 + (ball.z + 0.03 - lo) * j / 8
+            h = bvh.ray_cast(o, -fwd, 0.6)[0]
+            if h is not None and (h - ball).dot(fwd) > 0:
+                hits.append(h)
+    if not hits:
         return None
-    return head, tip
-
+    front = max((h - ball).dot(fwd) for h in hits)
+    near = [h for h in hits if (h - ball).dot(fwd) > front - 0.015]
+    tip = sum(near, V()) / len(near)
+    return head, ball, ball.lerp(tip, 0.85)
 
 def pair_hands(pr, armA, armB, bvhA, bvhB):
     """Hands and fingers: rings round each bone of the hand and every finger,
@@ -226,12 +254,13 @@ def pair_hands(pr, armA, armB, bvhA, bvhB):
         # feet: the shin's rings stop at the ankle, the toes poked through
         # boots. The axis runs from the ankle to the tip of the foot found on
         # the skin: toe bones point anywhere (Hanka's into the floor)
-        if "foot" + s in hA and "foot" + s in hB:
+        if FEET and "foot" + s in hA and "foot" + s in hB:
             fa, fb = _foot_axis(armA, hA, s, bvhA), _foot_axis(armB, hB, s, bvhB)
             if fa and fb:
-                segs.append(("foot" + s, fa, fb, (0.1, 0.25, 0.4, 0.55, 0.7, 0.85)))
+                segs.append(("foot" + s, (fa[0], fa[1]), (fb[0], fb[1]), (0.15, 0.35, 0.55, 0.75, 0.95)))
+                segs.append(("toes" + s, (fa[1], fa[2]), (fb[1], fb[2]), (0.25, 0.5, 0.75, 1.0)))
         for part, pa, pb, ts in segs:
-            shells = FOOT_SHELLS if part.startswith("foot") else HAND_SHELLS
+            shells = FOOT_SHELLS if part.startswith(("foot", "toes")) else HAND_SHELLS
             if isinstance(pa, tuple):
                 (a0, a1), (b0, b1) = pa, pb
             else:

@@ -69,6 +69,9 @@ dst_body = next(o for o in dst_objs if o.name.split(".")[0] == P["dst_body"])
 log("bodies", src_body.name, "->", dst_body.name)
 REFIT.HANDS = P.get("hands", True)
 body_shapes, liftA, liftB = REFIT.match_heels(ctx, src_body, dst_body, src_objs, dst_objs, log=log) if P.get("heels", True) else ({}, None, None)
+# a heel key put both feet in the same pose: rings along feet of different
+# shapes (Hanka's long foot on tiptoe) then bent the shoe flat and tore the stocking
+REFIT.FEET = P.get("feet", not body_shapes)
 
 field, info = REFIT.build_field(ctx, src_body, dst_body, hide_a=src_objs, hide_b=dst_objs, log=log)
 mA, mB, bvhA, bvhB = info["mA"], info["mB"], info["bvhA"], info["bvhB"]
@@ -325,7 +328,11 @@ if P.get("export", True):
             log("export:", os.path.basename(path), {k: inf[k] for k in ("bones", "triangles", "trimmed")},
                 "mask hides", (inf.get("mask") or {}).get("hidden_vertices"))
             report["export"].append(path)
-            if body_shapes:
+            # the heel key is the shoes' (and stockings') business: only a
+            # garment that reaches below the ankles sets it
+            ankle = min((dst_arm.matrix_world @ hmB[k].head).z for k in ("foot.l", "foot.r") if k in hmB) if any(k in hmB for k in ("foot.l", "foot.r")) else None
+            low = min((o.matrix_world @ v.co).z for v in o.data.vertices)
+            if body_shapes and (ankle is None or low < ankle):
                 mp = os.path.splitext(path)[0] + ".opensew.json"
                 meta = json.load(open(mp, encoding="utf-8")) if os.path.exists(mp) else {"body": dst_body.name}
                 meta["body_shapes"] = [{"name": k, "value": round(v * 100, 1)} for k, v in body_shapes.items()]
