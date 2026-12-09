@@ -21,12 +21,14 @@ def _areas_sorted(screen):
 def _split(context, win, screen, area, direction, factor):
     before = {a.as_pointer() for a in screen.areas}
     try:
-        with context.temp_override(window=win, screen=screen, area=area):
-            bpy.ops.screen.area_split(direction=direction, factor=factor)
+        with context.temp_override(window=win, screen=screen, area=area, region=_region(area)):
+            r = bpy.ops.screen.area_split(direction=direction, factor=factor)
     except Exception as e:
         print("[clothing_design] split failed:", e)
         return None
     new = [a for a in screen.areas if a.as_pointer() not in before]
+    if not new:
+        print("[clothing_design] split %s gave no new area (%s)" % (direction, r))
     return new[0] if new else None
 
 
@@ -198,77 +200,150 @@ def _defer_restore(prev_name, tries=8):
         pass
 
 
+_BUILDING = [False]
+
+
 def build(context, activate=True):
+    """Create the workspace, a step per timer tick.
+
+    Done in one go - switch to Layout, duplicate it, switch to the copy - the
+    workspace changes queued in that one tick were applied together by the
+    window manager and Blender 5.2 crashed in ED_workspace_change (a user's
+    unsaved scene lost; reproduced from the Scripting tab). Each switch now
+    lands before the next step runs."""
     win = context.window
     if win is None:
         return False, "The workspace can only be built in the Blender UI, not in background mode"
 
     ws = bpy.data.workspaces.get(NAME)
     if ws is not None:
-        if activate:
-            win.workspace = ws
+        if activate and win.workspace is not ws:
+            _later(lambda: _switch(win, ws))
             return True, "Switched to the '%s' workspace" % NAME
         return True, "The '%s' workspace is already in this file" % NAME
+    if _BUILDING[0]:
+        return True, "The '%s' workspace is being built" % NAME
 
     base = bpy.data.workspaces.get("Layout") or win.workspace
-    prev = win.workspace
-    try:
-        win.workspace = base
-        with context.temp_override(window=win):
-            bpy.ops.workspace.duplicate()
-    except Exception as e:
-        win.workspace = prev
-        return False, "Could not create the workspace: %s" % e
+    prev_name = win.workspace.name
+    before = {w.name for w in bpy.data.workspaces}
+    _BUILDING[0] = True
 
-    ws = win.workspace
-    if ws is base:
-        cand = [w for w in bpy.data.workspaces if w.name.startswith(base.name) and w is not base]
-        if cand:
-            ws = cand[-1]
+    def step_dup():
+        try:
+            if win.workspace is not base:
+                return 0.1            # the switch to Layout has not landed yet
+            with bpy.context.temp_override(window=win, workspace=base, screen=win.screen):
+                bpy.ops.workspace.duplicate()
+        except Exception as e:
+            print("[clothing_design] workspace duplicate failed:", e)
+            _BUILDING[0] = False
+            _switch(win, bpy.data.workspaces.get(prev_name))
+            return None
+        _later(step_layout, 0.2)
+        return None
+
+    def step_layout():
+        new = [w for w in bpy.data.workspaces if w.name not in before]
+        if not new:
+            _BUILDING[0] = False
+            return None
+        ws = new[0]
+        if win.workspace is not ws:
+            if not getattr(step_layout, "asked", False):
+                step_layout.asked = True
+                _switch(win, ws)
+            return 0.1
+        def done():
+            _BUILDING[0] = False
+            if not activate:
+                _later(lambda: _switch(win, bpy.data.workspaces.get(prev_name)), 0.2)
+
+        try:
+            ws.name = NAME
+            _lay_out(bpy.context, win, ws, done)
+        except Exception as e:
+            print("[clothing_design] workspace layout failed:", e)
+            done()
+        return None
+
+    if win.workspace is not base:
+        _switch(win, base)
+    _later(step_dup, 0.2)
+    return True, "Building the '%s' workspace" % NAME
+
+
+def _switch(win, ws):
+    if ws is not None and win.workspace is not ws:
+        try:
             win.workspace = ws
-    ws.name = NAME
+        except Exception:
+            pass
+    return None
+
+
+def _later(fn, delay=0.15):
+    try:
+        bpy.app.timers.register(fn, first_interval=delay)
+    except Exception:
+        pass
+
+
+def _lay_out(context, win, ws, done=None):
+    """Split the new workspace's viewport into pattern, side and main views.
+    The second split runs a tick after the first: in the same tick it
+    returned FINISHED but the screen had no new area yet. done() is called
+    at the end."""
     screen = ws.screens[0]
+
+    def finish(msg):
+        _defer_properties_tab(screen)
+        # put the tab at the end so the standard tab order is left as the user knows it
+        try:
+            with bpy.context.temp_override(window=win, workspace=ws, screen=screen):
+                bpy.ops.workspace.reorder_to_back()
+        except Exception:
+            pass
+        print("[clothing_design]", msg)
+        if done is not None:
+            done()
 
     v3ds = [a for a in _areas_sorted(screen) if a.type == 'VIEW_3D']
     if not v3ds:
-        return False, "No 3D viewport in the base workspace to split"
+        finish("No 3D viewport in the base workspace to split")
+        return
     main = v3ds[0]
-
-    left = _split(context, win, screen, main, 'VERTICAL', 0.32)
-    if left is None:
+    if _split(context, win, screen, main, 'VERTICAL', 0.32) is None:
         _setup_view(context, main, 'MAIN')
-        return True, "Workspace created (viewport split unavailable - single view)"
-    # the split gives two areas; the left-hand one is the pattern column
-    a, b = (left, main)
-    if a.x > b.x:
-        a, b = b, a
-    pattern_col, main = a, b
+        finish("Workspace created (viewport split unavailable - single view)")
+        return
 
-    side = _split(context, win, screen, pattern_col, 'HORIZONTAL', 0.5)
-    if side is not None:
-        top, bottom = (pattern_col, side)
-        if top.y < bottom.y:
-            top, bottom = bottom, top
-        _setup_view(context, top, 'PATTERN')
-        _setup_view(context, bottom, 'SIDE')
-    else:
-        _setup_view(context, pattern_col, 'PATTERN')
-    _setup_view(context, main, 'MAIN')
+    def second():
+        ctx = bpy.context
+        # the left-hand view is the pattern column (looked up again: area
+        # references taken before a split can be stale)
+        v3 = sorted([a for a in screen.areas if a.type == 'VIEW_3D'], key=lambda a: a.x)
+        pattern_col, main = v3[0], v3[-1]
+        before = {a.as_pointer() for a in screen.areas}
+        _split(ctx, win, screen, pattern_col, 'HORIZONTAL', 0.5)
+        _later(lambda: third(before, main), 0.15)
+        return None
 
-    _defer_properties_tab(screen)
-    # put the tab at the end so the standard tab order is left as the user knows it
-    try:
-        with context.temp_override(window=win, workspace=ws, screen=screen):
-            bpy.ops.workspace.reorder_to_back()
-    except Exception:
-        pass
-    if not activate and prev is not None:
-        # workspace.duplicate() activates the new workspace through a deferred
-        # window update that lands after this function returns, so a direct
-        # assignment here is overwritten. Re-assert it from a timer instead.
-        win.workspace = prev
-        _defer_restore(prev.name)
-    return True, "Created the '%s' workspace" % NAME
+    def third(before, main):
+        ctx = bpy.context
+        v3 = sorted([a for a in screen.areas if a.type == 'VIEW_3D'], key=lambda a: a.x)
+        col = [a for a in v3 if a.as_pointer() != main.as_pointer()]
+        if len(col) >= 2:
+            top, bottom = sorted(col, key=lambda a: -a.y)[:2]
+            _setup_view(ctx, top, 'PATTERN')
+            _setup_view(ctx, bottom, 'SIDE')
+        elif col:
+            _setup_view(ctx, col[0], 'PATTERN')
+        _setup_view(ctx, main, 'MAIN')
+        finish("Created the '%s' workspace" % NAME)
+        return None
+
+    _later(second, 0.15)
 
 
 def refresh_views(context):

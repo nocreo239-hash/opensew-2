@@ -159,7 +159,7 @@ def setup_cloth(context, ob):
     s.shear_damping = 5.0
     s.bending_damping = 0.5
     s.use_sewing_springs = True
-    s.sewing_force_max = cd.sew_force * getattr(ob.cd, "res_scale", 1.0)
+    s.sewing_force_max = cd.sew_force * getattr(ob.cd, "res_scale", 1.0) ** 2
     # Taking the fabric in while the seams are still open fights the stitching,
     # so it is applied at the weld instead (see close_seams).
     s.shrink_min = 0.0
@@ -183,7 +183,11 @@ def setup_cloth(context, ob):
     order_modifiers(ob)
     pc = mod.point_cache
     pc.frame_start = scn.frame_current
-    pc.frame_end = scn.frame_current + max(cd.stitch_frames + cd.settle_frames, 250)
+    # room for the stitch time scaled to the avatar (ops._stitch_steps) and
+    # its extra frames, up to 3x EXTRA_STITCH, before the settle
+    rs = max(1.0, getattr(ob.cd, "res_scale", 1.0))
+    pc.frame_end = scn.frame_current + max(
+        int((cd.stitch_frames + 3 * EXTRA_STITCH) * rs) + cd.settle_frames, 250)
     return mod
 
 
@@ -196,7 +200,9 @@ def reset_cache(ob):
                 pass
 
 
-DISPLAY_MODS = {'SUBSURF', 'SOLIDIFY'}
+# MASK: the part of a garment hidden under the layers over it
+# (shrink.hide_covered) - simulated and collided with all the same
+DISPLAY_MODS = {'SUBSURF', 'SOLIDIFY', 'MASK'}
 
 
 @contextmanager
@@ -256,7 +262,9 @@ def order_modifiers(ob):
     desired = []
     for t in MOD_ORDER:
         desired += [m for m in ob.modifiers if m.type == t]
-    desired += [m for m in ob.modifiers if m.type not in MOD_ORDER]
+    desired += [m for m in ob.modifiers if m.type not in MOD_ORDER and m.type != 'MASK']
+    # the hiding mask last: the collision modifier before it keeps the whole cloth
+    desired += [m for m in ob.modifiers if m.type == 'MASK']
     try:
         with bpy.context.temp_override(object=ob, active_object=ob):
             for i, m in enumerate(desired):
@@ -482,8 +490,10 @@ EXTRA_STITCH = 40   # frames of sewing allowed past Stitch Frames for open stitc
 def set_sew_force(ob, force):
     # the cap is per sewing spring: a garment meshed coarser for a big avatar
     # has fewer springs per metre of seam, so each may pull harder (0 is
-    # unlimited and stays so)
-    force = force * getattr(ob.cd, "res_scale", 1.0)
+    # unlimited and stays so). Squared: each vertex also carries res_scale^2
+    # more mass (setup_cloth), so a linear cap left the pull per kilo at
+    # 1/res_scale and the big avatar's seams stalled open.
+    force = force * getattr(ob.cd, "res_scale", 1.0) ** 2
     for mod in ob.modifiers:
         if mod.type == 'CLOTH':
             mod.settings.sewing_force_max = force
@@ -947,6 +957,57 @@ def bind_sleeves_to_arms(context, ob, arm, cap=0.18, elbow=0.25):
     return total
 
 
+def orient_outward(context, ob):
+    """Turn each connected part of the garment so its faces point away from
+    the body. recalc_face_normals guesses outward on an open surface from the
+    face farthest from its centre; on trousers - open at the waist and both
+    cuffs - that guess came out inward over the whole garment (95 % of
+    The Beast's faces). Keep Off Body then read a jacket laid outside them as
+    behind their surface and pushed it in through them, and the cloth solver,
+    whose collision thickness is taken along the normals, held it there: its
+    hem and front edges were caught inside the trousers, 40-60 stitches stayed
+    open and the jacket, re-sewn at full force, slid off the shoulders.
+    Returns how many parts were turned."""
+    from . import avatar as _av
+    bvh = _av.body_bvh(context)
+    me = ob.data
+    if bvh is None or not me.polygons:
+        return 0
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    mw = ob.matrix_world
+    nm = mw.to_3x3()
+    seen, flipped = set(), 0
+    for f0 in bm.faces:
+        if f0.index in seen:
+            continue
+        stack, island = [f0], []
+        seen.add(f0.index)
+        while stack:
+            f = stack.pop()
+            island.append(f)
+            for e in f.edges:
+                for g in e.link_faces:
+                    if g.index not in seen:
+                        seen.add(g.index)
+                        stack.append(g)
+        vote = 0.0
+        for f in island:
+            c = mw @ f.calc_center_median()
+            hit = bvh.find_nearest(c, 0.5)
+            if hit is None or hit[0] is None:
+                continue
+            vote += (nm @ f.normal).dot(hit[1]) * f.calc_area()
+        if vote < 0.0:
+            bmesh.ops.reverse_faces(bm, faces=island)
+            flipped += 1
+    if flipped:
+        bm.to_mesh(me)
+        me.update()
+    bm.free()
+    return flipped
+
+
 def close_seams(context, ob):
     """Freeze the stitched shape, weld the seams into real shared edges and put a
     fresh cloth solver on the result. Without this the sewing springs keep pulling
@@ -957,6 +1018,7 @@ def close_seams(context, ob):
         if mod.type == 'CLOTH':
             ob.modifiers.remove(mod)
     merged, skipped = weld_seams(ob, stitch_dist(scn, ob))
+    orient_outward(context, ob)
     # A weld merges each seam pair to its midpoint. Where the two edges sit
     # either side of a body ridge - the collar ends astride the trapezius -
     # that midpoint lands inside the body, and a cloth vert that starts a
@@ -999,8 +1061,8 @@ def set_gravity(ob, factor):
 
 
 PIN_GROUP = "CD_PIN_SHOULDER"
-# fraction of the stitch phase that holds the full collar; after it only the
-# back collar stays held (1.0 = held to the weld)
+# fraction of the stitch phase that holds the collar; after it the garment is
+# let go (1.0 = held to the weld)
 PIN_HOLD = 0.6
 
 

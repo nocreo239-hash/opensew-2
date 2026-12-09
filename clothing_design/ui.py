@@ -88,6 +88,10 @@ class CD_PT_avatar(_Base, Panel):
         row = col.row(align=True)
         row.operator("cd.set_avatar", icon='USER')
         row.operator("cd.measure", text="", icon='FILE_REFRESH')
+        ob = context.active_object
+        if (ob is not None and ob.type == 'MESH' and scn.cd.avatar is not None and ob is not scn.cd.avatar
+                and not ob.cd.is_garment and not ob.cd.is_pattern):
+            L.operator("cd.redrape", text="Re-drape Garments on %s" % ob.name, icon='MOD_CLOTH')
         L.prop(scn.cd, "facing")
         row = L.row(align=True)
         row.prop(scn.cd, "fit_pose")
@@ -187,6 +191,24 @@ class CD_PT_patterns(_Base, Panel):
             if g:
                 info += "  -  %d sewing springs" % g.get("cd_sewing_edges", 0)
             L.label(text=info, icon='INFO')
+        row = L.row(align=True)
+        row.operator("cd.pick_piece", text="Select Piece", icon='RESTRICT_SELECT_OFF')
+        row.operator("cd.edit_pattern", text="Edit Pattern", icon='CURVE_BEZCURVE')
+        row.operator("cd.shape_tool", text="Shapes", icon='MESH_PLANE')
+        row = L.row(align=True)
+        row.scale_y = 1.15
+        row.operator("cd.edit_sewing", text="Edit Sewing", icon='AUTOMERGE_ON')
+        row.operator("cd.auto_seam", text="Auto Sew", icon='LINKED')
+        if hasattr(scn, "cd_newton"):
+            L.prop(scn.cd_newton, "strain_map", text="Strain Map (how tight it fits)", icon='MOD_VERTEX_WEIGHT')
+        box = L.box()
+        box.label(text="Patterns from FreeSewing (freesewing.eu)", icon='FILE_IMAGE')
+        row = box.row(align=True)
+        row.operator("cd.freesewing_measurements", text="1. Copy Measurements", icon='COPYDOWN')
+        row.operator("cd.import_svg_pattern", text="2. Import SVG", icon='IMPORT')
+        ob = context.active_object
+        if ob is not None and ob.cd.is_pattern:
+            box.operator("cd.unfold_piece", text="Unfold %s (cut on fold)" % ob.name, icon='MOD_MIRROR')
 
 
 class CD_PT_patterns_advanced(_Base, Panel):
@@ -200,8 +222,14 @@ class CD_PT_patterns_advanced(_Base, Panel):
         L = self.layout
         row = L.row(align=True)
         row.operator("cd.draw_pattern", icon='GREASEPENCIL')
-        row.operator("cd.counterpart", text="Counterpart", icon='MOD_MIRROR')
-        row.prop(scn.cd, "draw_snap", text="")
+        row.operator("cd.edit_pattern", text="Edit", icon='CURVE_BEZCURVE')
+        row.operator("cd.counterpart", text="Counterpart", icon='ARROW_LEFTRIGHT')
+        row.operator("cd.mirror_piece", text="Mirror", icon='MOD_MIRROR')
+        L.prop(scn.cd, "draw_snap", text="Draw Snap")
+        L.prop(scn.cd, "show_pattern_overlay", icon='DRIVER_DISTANCE')
+        row = L.row(align=True)
+        row.prop(scn.cd, "dart_width", text="Dart W")
+        row.prop(scn.cd, "dart_depth", text="Depth")
         L.prop(scn.cd, "garment_name", text="Garment")
         col = L.column(align=True)
         col.prop(scn.cd, "resolution")
@@ -301,6 +329,50 @@ class CD_PT_piece(_Base, Panel):
         row.prop(ob.cd, "scale_w")
         row.prop(ob.cd, "scale_l")
         L.prop(ob.cd, "shift")
+        L.prop(ob.cd, "turn")
+        L.operator("cd.flip_piece", text="Flip (turn over)", icon='MOD_MIRROR')
+        L.prop(ob.cd, "strengthen")
+        from . import pleats as _pl
+        row = L.row(align=True)
+        npl = len(_pl.pleats_of(ob))
+        row.operator("cd.add_pleats", text="Pleats (%d)" % npl if npl else "Add Pleats", icon='ALIGN_JUSTIFY')
+        if npl:
+            row.operator("cd.remove_pleats", text="", icon='X')
+        el = [k for k in ob.keys() if k.startswith("cd_elastic_")]
+        if el:
+            box = L.box()
+            box.label(text="Elastic / gathered (share of the length)", icon='MOD_PHYSICS')
+            for k in el:
+                row = box.row(align=True)
+                row.prop(ob, '["%s"]' % k, text=k[len("cd_elastic_"):])
+                op = row.operator("cd.clear_elastic", text="", icon='X')
+                op.key = k
+        row = L.row(align=True)
+        tw = ob.cd.twin
+        if tw is not None and getattr(tw.cd, "twin", None) is ob:
+            row.label(text="Linked with %s" % tw.name, icon='LINKED')
+            row.operator("cd.unlink_twin", text="", icon='UNLINKED')
+        else:
+            row.operator("cd.link_twin", text="Link Symmetric (2 selected)", icon='LINKED')
+        lines = [n for n, _ in patterns.lines_of(ob) if ("cd_fold_" + n) in ob.keys()]
+        if lines:
+            box = L.box()
+            box.label(text="Internal lines: fold angle (deg)", icon='MOD_SIMPLEDEFORM')
+            for n in lines:
+                row = box.row(align=True)
+                row.prop(ob, '["cd_fold_%s"]' % n, text=n)
+                if ("cd_fold_%s_strength" % n) in ob.keys():
+                    row.prop(ob, '["cd_fold_%s_strength"]' % n, text="Strength")
+                # Fold Arrangement: start the simulation folded on this line
+                pk = "cd_prefold_" + n
+                row = box.row(align=True)
+                if pk in ob.keys():
+                    row.prop(ob, '["%s"]' % pk, text="  folded into place")
+                    op = row.operator("cd.prefold_flip", text="", icon='ARROW_LEFTRIGHT')
+                    op.line = n
+                else:
+                    op = row.operator("cd.prefold_line", text="  Fold Into Place", icon='MOD_SIMPLEDEFORM')
+                    op.line = n
         segs = patterns.segment_names(ob)
         if segs:
             box = L.box()
@@ -321,8 +393,26 @@ class CD_PT_seams(_Base, Panel):
         col.operator("cd.remove_seam", text="", icon='X')
         col.separator()
         col.operator("cd.clear_seams", text="", icon='TRASH')
+        i = scn.cd.active_seam
+        if 0 <= i < len(scn.cd.seams):
+            s = scn.cd.seams[i]
+            box = L.box()
+            box.label(text="Part of each edge sewn (Free Sewing)", icon='DRIVER_DISTANCE')
+            row = box.row(align=True)
+            row.prop(s, "a_from", text="A")
+            row.prop(s, "a_to", text="")
+            row = box.row(align=True)
+            row.prop(s, "b_from", text="B")
+            row.prop(s, "b_to", text="")
+            row = box.row(align=True)
+            row.prop(s, "auto_flip")
+            row.prop(s, "closed", text="Corners")
+            row = box.row(align=True)
+            row.prop(s, "fold_angle", text="Fold")
+            row.prop(s, "fold_strength", text="Strength")
         row = L.row(align=True)
         row.operator("cd.auto_seam", icon='AUTOMERGE_ON')
+        L.label(text="Edit Pattern: F free sew, D dart, L internal line", icon='INFO')
         if context.mode == 'EDIT_MESH':
             L.operator("cd.add_seam", icon='EDGESEL')
 
@@ -354,6 +444,9 @@ class CD_PT_sim(_Base, Panel):
 
         box = L.box().column(align=True)
         box.prop(scn.cd, "fabric", text="")
+        # Newton (Sew, Live Drape) takes Bending, Tension and Mass from here
+        # for every garment set to "Scene Fabric"; the rest is Blender cloth
+        box.label(text="Newton uses Bending, Tension, Mass", icon='INFO')
         box.prop(scn.cd, "shrink", slider=True)
         sub = box.column(align=True)
         sub.prop(scn.cd, "stiff_bend")
@@ -388,6 +481,9 @@ class CD_PT_finalize(_Base, Panel):
         sub.enabled = scn.cd.bind_armature
         sub.prop(scn.cd, "weight_method")
         row = L.row(align=True)
+        row.operator("cd.retopology", text="Retopology (Quads)", icon='MOD_REMESH')
+        row.operator("cd.retopology_undo", text="", icon='LOOP_BACK')
+        row = L.row(align=True)
         row.scale_y = 1.25
         row.operator("cd.finalize", text="Finalize", icon='CHECKMARK').all_garments = False
         row.operator("cd.finalize", text="Finalize All", icon='CHECKMARK').all_garments = True
@@ -407,6 +503,9 @@ class CD_PT_finalize(_Base, Panel):
         row = col.row(align=True)
         row.prop(scn.cd, "export_body_mask", text="Hide Body Under It", toggle=True)
         row.operator("cd.shrink_body", text="", icon='SHAPEKEY_DATA')
+        row = col.row(align=True)
+        row.prop(scn.cd, "hide_under_layers", text="Hide Under Layers", toggle=True)
+        row.operator("cd.hide_covered", text="", icon='FILE_REFRESH')
         L.prop(scn.cd, "export_suffix", text="Suffix")
         row = L.row(align=True)
         row.scale_y = 1.25

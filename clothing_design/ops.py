@@ -70,6 +70,7 @@ class CD_OT_set_avatar(Operator):
             self.report({'ERROR'}, "No mesh found to use as the avatar")
             return {'CANCELLED'}
         context.scene.cd.avatar = ob
+        overlays = avatar.split_overlays(context, ob)
         # a T-pose avatar is measured and sewn with its arms lowered
         posed = []
         rigob = avatar.find_armature(ob)
@@ -93,6 +94,8 @@ class CD_OT_set_avatar(Operator):
             extra += "; arms lowered from %.0f to %.0f deg for sewing" % (posed[0][1], posed[0][2])
         if swapped:
             extra += " (%s was too small to be the body)" % swapped
+        if overlays is not None:
+            extra += "; face overlay moved to %s (hidden)" % overlays.name
         self.report({'INFO'} if nl == 8 and not swapped else {'WARNING'},
                     "Avatar %s: %.0f cm tall, facing %s, chest %.0f cm%s"
                     % (ob.name, m["height"] * 100, context.scene.cd.facing,
@@ -341,8 +344,13 @@ def _make_garment(op, context, preset, fit, length, sleeves, name="", layer=None
             ob["cd_loose"] = spec["loose"] if isinstance(spec["loose"], str) else True
         made[spec["name"]] = ob
 
-    drop_seams_for(scn, gname)
-    for entry in seams:
+    # muted: every field set on a seam is a live update, and each one rebuilt
+    # the whole garment - 21 builds for one t-shirt, 25 s of a 25 s Add
+    # Garment over two garments on The Beast, and over a minute of frozen
+    # Blender for an Outfit. Built once, below.
+    with props.muted():
+      drop_seams_for(scn, gname)
+      for entry in seams:
         a, sa, b, sb = entry[:4]
         flip = entry[4] if len(entry) > 4 else None
         closed = entry[5] if len(entry) > 5 else False
@@ -531,8 +539,20 @@ class CD_OT_add_outfit(Operator):
                 self.report({'WARNING'}, "%s failed: %s" % (preset, e))
         sim.setup_layers(context)
         if self.sew_now and made:
-            bpy.ops.cd.sew(all_garments=True)
-            sim.relax_outfit(context)
+            from . import newton_live
+            if newton_live.use_for_sew(context):
+                # Newton sews the layers inside out and settles each one, so
+                # no relax pass: that one runs Blender's own cloth for ~150
+                # frames against the body and every layer, and on The Beast
+                # it froze the window for minutes. Sewn like the Sew All
+                # button, with its progress bar and Esc, when there is a window.
+                if context.window is not None:
+                    bpy.ops.cd.sew('INVOKE_DEFAULT', all_garments=True)
+                else:
+                    bpy.ops.cd.sew(all_garments=True)
+            else:
+                bpy.ops.cd.sew(all_garments=True)
+                sim.relax_outfit(context)
         self.report({'INFO'}, "%s: %s" % (label, " over ".join(made)))
         return {'FINISHED'}
 
@@ -566,15 +586,268 @@ class CD_OT_counterpart(Operator):
             cp.data = ob.data.copy()
             cp.name = ob.name + "_Back"
             patterns.move_to_collection(cp, patterns.get_collection(context, patterns.PATTERN_COLL))
-            cp.cd.anchor = COUNTERPART.get(ob.cd.anchor, ob.cd.anchor)
+            with props.muted():
+                cp.cd.anchor = COUNTERPART.get(ob.cd.anchor, ob.cd.anchor)
             cp.scale = ob.scale.copy()
             bb = [Vector(c) for c in cp.bound_box]
             w = max(p.x for p in bb) - min(p.x for p in bb)
             cp.location = (patterns.layout_slot(context, w), 0.0, ob.location.z)
             new.append(cp)
-        bpy.ops.cd.auto_seam()
+        bpy.ops.cd.auto_seam(involve=",".join(c.name for c in new))
         build.sync_garment(context, self.report)
         self.report({'INFO'}, "Created %d counterpart piece(s)" % len(new))
+        return {'FINISHED'}
+
+
+MIRROR_ANCHOR = {'TORSO_LEFT': 'TORSO_RIGHT', 'TORSO_RIGHT': 'TORSO_LEFT',
+                 'ARM_L': 'ARM_R', 'ARM_R': 'ARM_L', 'LEG_L': 'LEG_R', 'LEG_R': 'LEG_L'}
+
+
+def _mirrored_name(name):
+    for a, b in (("_L", "_R"), ("_R", "_L"), ("Left", "Right"), ("Right", "Left")):
+        if name.endswith(a):
+            return name[:-len(a)] + b
+    return name + "_Mirror"
+
+
+def mirror_piece(context, ob):
+    """A copy of pattern piece ob mirrored left to right across the body.
+
+    On the torso it stays on the same side of the body (front, back) - the
+    other front half of an open jacket - its outline flipped and its Spin and
+    sideways Shift turned round; left and right pieces swap. On a limb it goes
+    to the other arm or leg as it is: a limb's frame is already mirrored
+    between the two sides (presets use one sleeve outline for both)."""
+    cp = ob.copy()
+    cp.data = ob.data.copy()
+    cp.name = _mirrored_name(ob.name)
+    patterns.move_to_collection(cp, patterns.get_collection(context, patterns.PATTERN_COLL))
+    with props.muted():
+        if ob.cd.anchor in build.LIMB_ANCHORS:
+            cp.cd.anchor = MIRROR_ANCHOR[ob.cd.anchor]
+        else:
+            cp.cd.anchor = MIRROR_ANCHOR.get(ob.cd.anchor, ob.cd.anchor)
+            cp.cd.spin = -ob.cd.spin
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(cp.data)
+                for v in bm.verts:
+                    v.co.x = -v.co.x
+                bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
+                bm.to_mesh(cp.data)
+            finally:
+                bm.free()
+            cp.data.update()
+            try:
+                ends = json.loads(ob.get("cd_seg_ends", "{}"))
+                cp["cd_seg_ends"] = json.dumps({k: [[-p[0], p[1]] for p in v] for k, v in ends.items()})
+            except Exception:
+                pass
+            try:
+                if ob.get("cd_outline"):
+                    cp["cd_outline"] = json.dumps([[s, [[-p[0], p[1]] for p in pts]]
+                                                   for s, pts in json.loads(ob["cd_outline"])])
+            except Exception:
+                pass
+            try:
+                if ob.get("cd_lines"):
+                    cp["cd_lines"] = json.dumps([[s, [[-p[0], p[1]] for p in pts]]
+                                                 for s, pts in json.loads(ob["cd_lines"])])
+            except Exception:
+                pass
+        sh = Vector(ob.cd.shift)
+        cp.cd.shift = (-sh.x, sh.y, sh.z)
+    cp.scale = ob.scale.copy()
+    bb = [Vector(c) for c in cp.bound_box]
+    w = max(p.x for p in bb) - min(p.x for p in bb)
+    cp.location = (patterns.layout_slot(context, w), 0.0, ob.location.z)
+    # linked symmetric pieces (MD's Symmetric Pattern): editing one edits the
+    # other; on the torso mirrored, on a limb the same outline
+    from . import pattern_edit
+    pattern_edit.link_twins(ob, cp, flip=ob.cd.anchor not in build.LIMB_ANCHORS)
+    return cp
+
+
+class CD_OT_link_twin(Operator):
+    bl_idname = "cd.link_twin"
+    bl_label = "Link Symmetric"
+    bl_description = ("Link two selected pattern pieces as symmetric twins: an edit to one's outline, "
+                      "darts or internal lines is made to the other. The active piece's shape wins at "
+                      "the next edit")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import pattern_edit
+        sel = _patterns_selected(context)
+        a = context.active_object
+        if a is None or not a.cd.is_pattern or len(sel) != 2 or a not in sel:
+            self.report({'ERROR'}, "Select two pattern pieces (the one to copy from active)")
+            return {'CANCELLED'}
+        b = sel[0] if sel[1] is a else sel[1]
+        flip = a.cd.anchor not in build.LIMB_ANCHORS
+        pattern_edit.link_twins(a, b, flip)
+        segs = pattern_edit.outline_of(a)
+        if pattern_edit.sync_twin(context, a, segs) is None:
+            self.report({'WARNING'}, "Linked, but %s could not be re-shaped" % b.name)
+        build.sync_garment(context, None, a.cd.garment)
+        self.report({'INFO'}, "%s and %s are linked (%s)" % (a.name, b.name, "mirrored" if flip else "same shape"))
+        return {'FINISHED'}
+
+
+class CD_OT_flip_piece(Operator):
+    bl_idname = "cd.flip_piece"
+    bl_label = "Flip Piece"
+    bl_description = ("Turn the active pattern piece over (mirrored left to right), keeping its edges and "
+                      "seams; its linked twin follows. For a piece that lands back to front")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return ob is not None and ob.cd.is_pattern
+
+    def execute(self, context):
+        from . import pattern_edit
+        ob = context.active_object
+        if not pattern_edit.flip_piece(context, ob):
+            self.report({'ERROR'}, "The piece could not be flipped")
+            return {'CANCELLED'}
+        build.sync_garment(context, None, ob.cd.garment)
+        self.report({'INFO'}, "%s flipped" % ob.name)
+        return {'FINISHED'}
+
+
+class CD_OT_clear_elastic(Operator):
+    bl_idname = "cd.clear_elastic"
+    bl_label = "Not Elastic"
+    bl_description = "Make this edge plain again (and its linked twin's)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    key: StringProperty()
+
+    def execute(self, context):
+        from . import pattern_edit
+        ob = context.active_object
+        if ob is None or not self.key.startswith(pattern_edit.ELASTIC_KEY):
+            return {'CANCELLED'}
+        pattern_edit.set_elastic(ob, self.key[len(pattern_edit.ELASTIC_KEY):], None)
+        return {'FINISHED'}
+
+
+class CD_OT_unlink_twin(Operator):
+    bl_idname = "cd.unlink_twin"
+    bl_label = "Unlink Symmetric"
+    bl_description = "Stop editing this piece and its twin together"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import pattern_edit
+        ob = context.active_object
+        if ob is None or not ob.cd.is_pattern:
+            return {'CANCELLED'}
+        pattern_edit.unlink_twin(ob)
+        return {'FINISHED'}
+
+
+def _lr_swap(name):
+    """name with a trailing left/right marker swapped, or None without one."""
+    for a, b in (("_L", "_R"), ("_R", "_L"), ("Left", "Right"), ("Right", "Left")):
+        if name.endswith(a):
+            return name[:-len(a)] + b
+    return None
+
+
+def mirror_seams(context, src, cp):
+    """Give the mirrored copy cp the seams src has, mirrored: a seam from
+    src.shoulder_L to Back.shoulder_L becomes cp.shoulder_L to Back.shoulder_R,
+    one to Sleeve_L.cap becomes one to Sleeve_R.cap. Auto Sew cannot find
+    these: a shoulder seam runs over the body, which Auto Sew takes as a sign
+    two edges do not belong together. Partners that do not exist, or edges
+    already sewn, are skipped. Returns how many seams were added."""
+    scn = context.scene
+    # an edge sewn in parts (free sewing) is taken per part
+    taken = set()
+    for s in scn.cd.seams:
+        if s.obj_a:
+            taken.add((s.obj_a.name, s.seg_a, round(s.a_from, 3), round(s.a_to, 3)))
+        if s.obj_b:
+            taken.add((s.obj_b.name, s.seg_b, round(s.b_from, 3), round(s.b_to, 3)))
+    add = []
+    for s in list(scn.cd.seams):
+        if s.obj_a is src and s.obj_b is src:
+            # a dart (or any seam within the piece): the copy gets its own
+            key = (cp.name, s.seg_a, round(s.a_from, 3), round(s.a_to, 3))
+            if key not in taken and s.seg_a in patterns.segment_names(cp) + patterns.line_names(cp):
+                add.append((s.seg_a, (s.a_from, s.a_to), cp, s.seg_b, (s.b_from, s.b_to), s.closed,
+                            (s.flip, s.auto_flip)))
+                taken.add(key)
+            continue
+        for mine, my_seg, my_r, other, o_seg, o_r in (
+                (s.obj_a, s.seg_a, (s.a_from, s.a_to), s.obj_b, s.seg_b, (s.b_from, s.b_to)),
+                (s.obj_b, s.seg_b, (s.b_from, s.b_to), s.obj_a, s.seg_a, (s.a_from, s.a_to))):
+            if mine is not src or other is None:
+                continue
+            sw = _lr_swap(other.name)
+            partner = bpy.data.objects.get(sw) if sw else other
+            if partner is None or partner is cp:
+                continue
+            segs = patterns.segment_names(partner) + patterns.line_names(partner)
+            sp = _lr_swap(o_seg)
+            if not sp or sp not in segs:
+                sp = o_seg if o_seg in segs else None
+            kp = (partner.name, sp, round(o_r[0], 3), round(o_r[1], 3))
+            km = (cp.name, my_seg, round(my_r[0], 3), round(my_r[1], 3))
+            if sp is None or kp in taken or km in taken:
+                continue
+            add.append((my_seg, my_r, partner, sp, o_r, s.closed, None))
+            taken.add(kp); taken.add(km)
+    with props.muted():
+        for my_seg, my_r, partner, sp, o_r, closed, fl in add:
+            n = scn.cd.seams.add()
+            n.name = "%s.%s - %s.%s" % (cp.name, my_seg, partner.name, sp)
+            n.obj_a, n.seg_a, n.obj_b, n.seg_b = cp, my_seg, partner, sp
+            n.a_from, n.a_to = my_r
+            n.b_from, n.b_to = o_r
+            if fl is None:
+                # the copy's outline runs the other way round: a fixed direction
+                # copied from the original would be wrong, so work it out
+                n.auto_flip = True
+            else:
+                n.flip, n.auto_flip = fl
+            n.closed = closed
+    return len(add)
+
+
+class CD_OT_mirror_piece(Operator):
+    bl_idname = "cd.mirror_piece"
+    bl_label = "Mirror Copy"
+    bl_description = ("Copy the selected piece mirrored left to right: on the torso it stays on the "
+                      "same side of the body (the other front half of an open jacket), on a limb it "
+                      "goes to the other arm or leg. Edges that meet are sewn")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    sew: BoolProperty(name="Sew Edges That Meet", default=True)
+
+    def execute(self, context):
+        sel = _patterns_selected(context)
+        if not sel:
+            self.report({'ERROR'}, "Select a pattern piece")
+            return {'CANCELLED'}
+        new = [(ob, mirror_piece(context, ob)) for ob in sel]
+        for o in context.selected_objects:
+            o.select_set(False)
+        for _, cp in new:
+            cp.select_set(True)
+        context.view_layer.objects.active = new[-1][1]
+        if self.sew:
+            # the original's seams, mirrored; a piece with none yet (just
+            # drawn) falls back to Auto Sew against the rest of the garment
+            bare = [cp.name for src, cp in new if not mirror_seams(context, src, cp)]
+            if bare:
+                bpy.ops.cd.auto_seam(involve=",".join(bare))
+        new = [cp for _, cp in new]
+        build.sync_garment(context, self.report)
+        self.report({'INFO'}, "Mirrored %d piece(s): %s" % (len(new), ", ".join(c.name for c in new)))
         return {'FINISHED'}
 
 
@@ -652,12 +925,25 @@ class CD_OT_auto_seam(Operator):
                              description="Also sew a piece to itself, as a sleeve tube does. "
                                          "Off by default, since two edges of one panel are "
                                          "rarely meant to join")
+    # Comma-separated piece names: only sew pairs where one side is one of
+    # these, against every piece of the garment, keeping the seams it has.
+    # Mirror Copy and Counterpart used to run a plain Auto Sew with just the
+    # new piece selected, and "Replace Existing" dropped every seam of the
+    # garment while finding nothing to sew back.
+    involve: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def execute(self, context):
         scn = context.scene
         m = avatar.measure(context)
         fwd, side = avatar.basis(scn.cd.facing)
-        pieces = _patterns_selected(context) or build.garment_pieces(context)
+        involve = {n for n in self.involve.split(",") if n}
+        if involve:
+            self.replace = False
+            pieces = build.garment_pieces(context)
+            pieces += [o for o in (bpy.data.objects.get(n) for n in involve)
+                       if o is not None and o not in pieces]
+        else:
+            pieces = _patterns_selected(context) or build.garment_pieces(context)
         if len(pieces) < 1:
             self.report({'ERROR'}, "No pattern pieces")
             return {'CANCELLED'}
@@ -677,6 +963,8 @@ class CD_OT_auto_seam(Operator):
             for j in range(i + 1, len(segs)):
                 oa, sa, pa, la = segs[i]
                 ob_, sb, pb, lb = segs[j]
+                if involve and oa.name not in involve and ob_.name not in involve:
+                    continue
                 if oa is ob_:
                     if sa == sb or not self.self_seams:
                         continue
@@ -696,11 +984,11 @@ class CD_OT_auto_seam(Operator):
         if self.replace:
             for gname in {ob.cd.garment for ob in pieces}:
                 drop_seams_for(scn, gname)
-        used = set()
-        for ob_ in pieces:
-            pass
         existing = {(s.obj_a.name if s.obj_a else "", s.seg_a,
                      s.obj_b.name if s.obj_b else "", s.seg_b) for s in scn.cd.seams}
+        # an edge already sewn keeps its seam and takes no second one
+        taken = {(k[0], k[1]) for k in existing} | {(k[2], k[3]) for k in existing}
+        used = {i for i, (o, s, _, _) in enumerate(segs) if (o.name, s) in taken}
         n = 0
         for c, i, j, rev in cands:
             if i in used or j in used:
@@ -713,7 +1001,7 @@ class CD_OT_auto_seam(Operator):
             s = scn.cd.seams.add()
             s.name = "%s.%s - %s.%s" % (oa.name, sa, ob_.name, sb)
             s.obj_a, s.seg_a, s.obj_b, s.seg_b = oa, sa, ob_, sb
-            s.flip = rev
+            s["flip"] = rev       # a hint only: Auto Direction stays on
             used.add(i); used.add(j)
             n += 1
         build.sync_garment(context, None)
@@ -921,7 +1209,14 @@ class CD_OT_draw_pattern(Operator):
         ob.select_set(True)
         context.view_layer.objects.active = ob
         build.sync_garment(context, None)
-        self.report({'INFO'}, "Panel created with %d edges" % n)
+        coarse = ob.get("cd_coarse")
+        if coarse:
+            w, h, t = coarse
+            self.report({'WARNING'}, "This piece is %.1f x %.1f m - meshed at %.1f cm instead of %.1f "
+                        "so Blender does not hang. Patterns are drawn at real size: zoom in "
+                        "(a t-shirt front is about 0.6 x 0.7 m)" % (w, h, t * 100, scn.cd.resolution * rs * 100))
+        else:
+            self.report({'INFO'}, "Panel created with %d edges" % n)
         return {'FINISHED'}
 
 
@@ -1229,6 +1524,13 @@ def _stitch_steps(context, g, others, force, frames, extra=True, out=None, draft
     weld distance. Fills out with closed (at most FALLBACK_OPEN open), the
     stitches left open and the widest of them."""
     scn = context.scene
+    # A large avatar (res_scale > 1) starts its pieces proportionally further
+    # apart, and the sewing force is already scaled for it, but the frames
+    # were not: on The Beast 12 coat stitches were still open after 80+40
+    # frames and the coat was re-sewn at full force, crushed into wrinkles.
+    # Scale the stitch time the same way (1 on every avatar up to SIZE_REF).
+    rs = max(1.0, getattr(g.cd, "res_scale", 1.0))
+    frames = int(round(frames * rs))
     sim.setup_cloth(context, g)
     if draft:
         for m in g.modifiers:
@@ -1237,8 +1539,7 @@ def _stitch_steps(context, g, others, force, frames, extra=True, out=None, draft
     sim.set_sew_force(g, force)
     sim.kick_solver(context, g)
     # Over another garment, hold the collar on the shoulders while the seams
-    # close; from 60% keep only the back collar - the part the garment hangs
-    # from - so the front can draw in to the neck before it is welded.
+    # close, and let go at PIN_HOLD so the neck can draw in before the weld.
     # Straight on the body friction holds it, and the pins do harm there:
     # they hold the shoulder seams open until they let go, the seam then
     # snaps shut with the back still pinned, and the back folds over itself
@@ -1251,14 +1552,31 @@ def _stitch_steps(context, g, others, force, frames, extra=True, out=None, draft
     with sim.cages_only(others):
         for i in range(frames):
             if i == hold:
-                sim.pin_shoulders(context, g, torso_anchors=('TORSO_BACK',))
+                # let go of the collar altogether. Keeping the back collar
+                # held to the weld (as it was) stopped the front neck closing
+                # on a broad trapezius: 2-4 collar stitches stayed open on
+                # Hanka, Minase, Vlau and The Beast, and the last three were
+                # re-sewn at full force; let go here, all of them close, with
+                # the jacket at the same height (Manuka unchanged)
+                sim.unpin_shoulders(g)
             scn.frame_set(scn.frame_current + 1)
             yield ("stitch", 1)
         if extra:
             # with a capped sewing force a stitch can still be open here; the
             # weld drops any stitch wider than Max Stitch Gap, which would
             # leave that part of the seam open for good
-            while n < sim.EXTRA_STITCH and sim.stitch_gaps(context, g, sim.stitch_dist(scn, g))[1] > 0:
+            # Past the scaled allowance keep going (up to 3x) only while the
+            # widest gap is still closing by 5% per 5 frames: a stalled stitch
+            # (Mao's hoodie sleeves) stops there as before.
+            limit = int(sim.EXTRA_STITCH * rs)
+            prev = None
+            while n < 3 * limit:
+                gap_now, n_open_now = sim.stitch_gaps(context, g, sim.stitch_dist(scn, g))
+                if n_open_now == 0:
+                    break
+                if n >= limit and prev is not None and gap_now > prev * 0.95:
+                    break
+                prev = gap_now
                 for _ in range(5):
                     scn.frame_set(scn.frame_current + 1)
                     yield ("extra", 1)
@@ -1297,6 +1615,16 @@ def _sew_steps(targets, msgs, draft=False):
     frames planned) so the modal operator can show progress. Uses
     bpy.context throughout - a context kept from when it started goes stale
     between the modal's timer ticks."""
+    from . import newton_live
+    if newton_live.use_for_sew(bpy.context):
+        # GPU sew (Live Drape run to the end): seconds instead of minutes
+        try:
+            yield from newton_live.sew_steps(targets, msgs, draft)
+            return
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            msgs.append("Newton failed (%s), sewn with Blender's cloth instead" % e)
     context = bpy.context
     scn = context.scene
     if _ensure_lowered(context):
@@ -1427,7 +1755,8 @@ class CD_OT_sew(Operator):
 
     @classmethod
     def poll(cls, context):
-        return not sewing()
+        from . import newton_live
+        return not sewing() and not newton_live.running()
 
     _timer = None
     _gen = None
@@ -1444,7 +1773,7 @@ class CD_OT_sew(Operator):
 
     def _report_done(self):
         what = "Quick-sewn: " if self.draft else "Sewn: "
-        self.report({'INFO'}, what + ", ".join(self._msgs))
+        self.report({'INFO'}, what + ", ".join(self._msgs) + _hide_under(bpy.context))
 
     def execute(self, context):
         # from a script (or F3 without a window): run to the end in one go
@@ -1772,6 +2101,7 @@ def _finalize_one(context, ob):
             msgs.append("%d open stitches removed" % left)
     sim.add_subdivision(ob, scn.cd.subdiv_levels, scn.cd.subdiv_render)
     holes = sim.close_stray_holes(ob)
+    sim.orient_outward(context, ob)
     if holes:
         msgs.append("%d stray hole%s closed" % (holes, "" if holes == 1 else "s"))
     if scn.cd.thickness > 0.0:
@@ -1813,7 +2143,40 @@ class CD_OT_finalize(Operator):
         for ob in targets:
             msgs = _finalize_one(context, ob)
             out.append(("%s: " % ob.cd.garment if len(targets) > 1 else "") + "; ".join(msgs))
-        self.report({'INFO'}, " | ".join(out))
+        self.report({'INFO'}, " | ".join(out) + _hide_under(context))
+        return {'FINISHED'}
+
+
+def _hide_under(context):
+    """Hide what the outer layers cover (Hide Under Layers), after a sew or a
+    finalize changed the shapes. A note for the report, '' if nothing hidden."""
+    if not context.scene.cd.hide_under_layers:
+        return ""
+    from . import shrink as cd_shrink
+    try:
+        res = cd_shrink.hide_covered(context)
+    except Exception as e:
+        print("[clothing_design] hide under layers failed:", e)
+        return ""
+    res = [(g, n) for g, n, _ in res if n]
+    if not res:
+        return ""
+    return " | hidden under the layers over them: " + ", ".join(
+        "%s %d vertices" % (g.cd.garment or g.name, n) for g, n in res)
+
+
+class CD_OT_hide_covered(Operator):
+    bl_idname = "cd.hide_covered"
+    bl_label = "Hide Under Layers"
+    bl_description = ("Work out again which part of each garment the garments over it cover, "
+                      "and hide it (after dragging or editing a garment by hand)")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        if context.object and context.object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        note = _hide_under(context)
+        self.report({'INFO'}, note.strip(" |") or "Nothing covered to hide")
         return {'FINISHED'}
 
 
@@ -2060,11 +2423,11 @@ for _cls in (CD_OT_add_garment, CD_OT_add_outfit, CD_OT_change_garment, CD_OT_re
 CLASSES = (
     CD_OT_import_character, CD_OT_set_avatar, CD_OT_measure, CD_OT_add_garment,
     CD_OT_change_garment, CD_OT_remove_garment,
-    CD_OT_add_outfit, CD_OT_sync, CD_OT_counterpart,
+    CD_OT_add_outfit, CD_OT_sync, CD_OT_counterpart, CD_OT_mirror_piece, CD_OT_link_twin, CD_OT_unlink_twin, CD_OT_clear_elastic, CD_OT_flip_piece,
     CD_OT_auto_seam, CD_OT_add_seam, CD_OT_remove_seam, CD_OT_clear_seams,
     CD_OT_draw_pattern, CD_OT_grab, CD_OT_unsew, CD_OT_sew, CD_OT_setup_layers,
     CD_OT_garment_layer, CD_OT_setup_sim, CD_OT_drape, CD_OT_close_seams, CD_OT_settle,
-    CD_OT_relax, CD_OT_reset_sim, CD_OT_finalize, CD_OT_shrink_body, CD_OT_export_vrchat, CD_OT_animate, CD_OT_rest_pose,
+    CD_OT_relax, CD_OT_reset_sim, CD_OT_finalize, CD_OT_hide_covered, CD_OT_shrink_body, CD_OT_export_vrchat, CD_OT_animate, CD_OT_rest_pose,
     CD_OT_build_workspace, CD_OT_frame_view,
 )
 

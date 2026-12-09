@@ -378,6 +378,7 @@ def create_panel(context, name, segs, target=None, garment=None,
     """Build a pattern piece from a list of (segment_name, [Vector2...])."""
     scn = context.scene
     target = target or scn.cd.resolution
+    target, coarse = _cap_resolution(segs, target)
     pts2d, labels = resample_loop(segs, target)
     if len(pts2d) < 3:
         raise RuntimeError("outline needs at least 3 points")
@@ -437,9 +438,45 @@ def create_panel(context, name, segs, target=None, garment=None,
         if len(pts) >= 2:
             ends[sname] = [[pts[0].x, pts[0].y], [pts[-1].x, pts[-1].y]]
     ob["cd_seg_ends"] = json.dumps(ends)
+    # the outline as drafted (curves as their points), for Edit Pattern
+    ob["cd_outline"] = json.dumps([[s, [[p[0] - cx, p[1] - cz] for p in poly]] for s, poly in segs])
 
     ob.location = (layout_slot(context, width), 0.0, zc)
+    if coarse:
+        ob["cd_coarse"] = coarse     # (width m, height m, resolution m) for the caller's report
     return ob
+
+
+# A piece drawn in an empty scene has no body to give the scale: the default
+# view spans some 20 m, and a "small" outline drawn there was 10 x 8 m -
+# 247,000 vertices at 1.8 cm, 38 s to mesh in Python and minutes of frozen
+# Blender once subdivided and shown. Past this many vertices the piece is
+# meshed coarser instead, and the caller says so.
+MAX_PANEL_VERTS = 20000
+
+
+def _cap_resolution(segs, target):
+    """(target, None) or, for an outline too big for it, (coarser target,
+    (width, height, coarser target))."""
+    pts = []
+    for _, sp in segs:
+        for p in sp:
+            if not pts or (Vector(p) - pts[-1]).length > 1e-9:
+                pts.append(Vector(p))
+    if len(pts) < 3:
+        return target, None
+    area = 0.0
+    for i in range(len(pts)):
+        a, b = pts[i], pts[(i + 1) % len(pts)]
+        area += a.x * b.y - b.x * a.y
+    area = abs(area) * 0.5
+    # a mesh of near-equilateral triangles of side t has ~1.15 / t^2 vertices per m2
+    if area * 1.15 / (target * target) <= MAX_PANEL_VERTS:
+        return target, None
+    t = (area * 1.15 / MAX_PANEL_VERTS) ** 0.5
+    w = max(p.x for p in pts) - min(p.x for p in pts)
+    h = max(p.y for p in pts) - min(p.y for p in pts)
+    return t, (w, h, t)
 
 
 def segment_names(ob):
@@ -447,10 +484,161 @@ def segment_names(ob):
             if vg.name.startswith(SEG_PREFIX)]
 
 
+# ---------------------------------------------------------------- internal lines
+#
+# Marvelous Designer's internal lines: a line drawn inside a piece that can be
+# sewn like an edge (a pocket's placement, a yoke laid over a front). Each is
+# kept in ob["cd_lines"] as [name, [[x, z], ...]] in the piece's local X/Z;
+# after every meshing the verts nearest the line are pulled onto it and put in
+# the vertex group LINE_<name>. A seam names a line like a segment.
+LINE_PREFIX = "LINE_"
+
+
+def line_names(ob):
+    return [vg.name[len(LINE_PREFIX):] for vg in ob.vertex_groups
+            if vg.name.startswith(LINE_PREFIX)]
+
+
+def lines_of(ob):
+    try:
+        return [(n, [Vector((p[0], p[1])) for p in pts]) for n, pts in json.loads(ob.get("cd_lines", "[]"))]
+    except Exception:
+        return []
+
+
+def _poly_param(pts, p):
+    """Arc length along polyline pts (Vector2) of the point nearest p, and the distance."""
+    best, bs, acc = 1e18, 0.0, 0.0
+    for a, b in zip(pts, pts[1:]):
+        ab = b - a
+        L2 = ab.length_squared
+        t = 0.0 if L2 < 1e-16 else max(0.0, min(1.0, (p - a).dot(ab) / L2))
+        q = a + ab * t
+        d = (p - q).length
+        if d < best:
+            best, bs = d, acc + ab.length * t
+        acc += ab.length
+    return bs, best
+
+
+def apply_lines(ob, target=None):
+    """Pull the verts nearest each internal line onto it and (re)make its
+    LINE_ group. Returns the number of lines placed."""
+    me = ob.data
+    for vg in list(ob.vertex_groups):
+        if vg.name.startswith(LINE_PREFIX):
+            ob.vertex_groups.remove(vg)
+    lines = lines_of(ob)
+    if not lines or not len(me.vertices):
+        return 0
+    if target is None:
+        ls = sorted((me.vertices[e.vertices[0]].co - me.vertices[e.vertices[1]].co).length
+                    for e in me.edges)
+        target = ls[len(ls) // 2] if ls else 0.02
+    kd = KDTree(len(me.vertices))
+    for v in me.vertices:
+        kd.insert(v.co, v.index)
+    kd.balance()
+    done = 0
+    used = set()
+    for name, pts in lines:
+        if len(pts) < 2:
+            continue
+        total = sum((b - a).length for a, b in zip(pts, pts[1:]))
+        n = max(1, int(round(total / target)))
+        members = []
+        for k in range(n + 1):
+            s = total * k / n
+            # the point at arc length s
+            acc = 0.0
+            q = pts[-1]
+            for a, b in zip(pts, pts[1:]):
+                L = (b - a).length
+                if acc + L >= s - 1e-12:
+                    q = a.lerp(b, 0.0 if L < 1e-12 else (s - acc) / L)
+                    break
+                acc += L
+            co, i, d = kd.find((q.x, 0.0, q.y))
+            if i is None or d > target * 0.8 or i in used:
+                continue
+            used.add(i)
+            members.append(i)
+            me.vertices[i].co.x, me.vertices[i].co.z = q.x, q.y
+        if len(members) >= 2:
+            vg = ob.vertex_groups.new(name=LINE_PREFIX + name)
+            vg.add(members, 1.0, 'REPLACE')
+            done += 1
+    me.update()
+    return done
+
+
+def _line_verts(ob, seg):
+    vg = ob.vertex_groups.get(LINE_PREFIX + seg)
+    if vg is None:
+        return []
+    gi = vg.index
+    members = [v.index for v in ob.data.vertices
+               if any(g.group == gi and g.weight > 0.5 for g in v.groups)]
+    pts = dict(lines_of(ob)).get(seg)
+    vs = ob.data.vertices
+    if not pts:
+        return members
+    return sorted(members, key=lambda i: _poly_param(pts, Vector((vs[i].co.x, vs[i].co.z)))[0])
+
+
+def chain_fracs(ob, idx, closed_end=None):
+    """Arc-length fraction (0..1) of each vert of chain idx along the piece
+    (local X/Z, piece scale applied). closed_end: the end corner past the
+    chain, counted in the length so a segment's fractions match its outline."""
+    vs = ob.data.vertices
+    sx, sz = ob.scale.x, ob.scale.z
+    pts = [vs[i].co for i in idx] + ([vs[closed_end].co] if closed_end is not None else [])
+    steps = [math.hypot((b.x - a.x) * sx, (b.z - a.z) * sz) for a, b in zip(pts, pts[1:])]
+    med = sorted(steps)[len(steps) // 2] if steps else 0.0
+    d = [0.0]
+    for st in steps:
+        # a jump across a dart cut into the edge is not edge length
+        d.append(d[-1] + (0.0 if med > 0 and st > 2.5 * med else st))
+    L = d[-1] or 1.0
+    return [x / L for x in d[:len(idx)]], d[-1]
+
+
+def seam_side(ob, seg, closed=False, t0=0.0, t1=1.0):
+    """The verts of one side of a seam: segment (or internal line) seg's
+    chain, cut to the range t0..t1 of its length (free sewing, MD style)."""
+    lo, hi = min(t0, t1), max(t0, t1)
+    if ob.vertex_groups.get(SEG_PREFIX + seg) is None and ob.vertex_groups.get(LINE_PREFIX + seg) is not None:
+        idx = _line_verts(ob, seg)
+        if lo <= 1e-6 and hi >= 1 - 1e-6:
+            return idx
+        f, _ = chain_fracs(ob, idx)
+    else:
+        if lo <= 1e-6 and hi >= 1 - 1e-6:
+            return segment_verts(ob, seg, closed)
+        full = segment_verts(ob, seg, True)
+        idx = segment_verts(ob, seg, False)
+        end = full[-1] if len(full) > len(idx) else None
+        f, _ = chain_fracs(ob, idx, end)
+        if closed and end is not None:
+            idx = idx + [end]
+            f = f + [1.0]
+    if not idx:
+        return []
+    pad = 0.5 / max(1, len(idx))
+    out = [i for i, x in zip(idx, f) if lo - pad <= x <= hi + pad]
+    if len(out) < 2:
+        # a range shorter than one vert spacing: the two nearest verts
+        k = min(range(len(f)), key=lambda j: abs(f[j] - (lo + hi) * 0.5))
+        out = idx[max(0, k - 1):k + 1] if k > 0 else idx[:2]
+    return out
+
+
 def segment_verts(ob, seg, closed=False):
     """Indices of the verts in a segment, ordered along the boundary. A
     segment holds its start corner but not its end one (that starts the next
     segment); closed adds the end corner."""
+    if ob.vertex_groups.get(SEG_PREFIX + seg) is None and ob.vertex_groups.get(LINE_PREFIX + seg) is not None:
+        return _line_verts(ob, seg)
     chain = _segment_verts(ob, seg)
     if closed and len(chain) >= 2:
         last, prev = chain[-1], chain[-2]
@@ -499,7 +687,44 @@ def _segment_verts(ob, seg):
     if not members:
         return []
     chain = order_chain(ob.data, members)
+    if len(chain) < len(members):
+        # a segment split in two runs (a dart cut into the hem): join the
+        # runs in order along the outline, skipping the dart between them
+        return _join_runs(ob, seg, members, chain)
     return orient_chain(ob, seg, chain)
+
+
+def _join_runs(ob, seg, members, first):
+    runs = [first]
+    left = set(members) - set(first)
+    while left:
+        r = order_chain(ob.data, left)
+        if not r:
+            break
+        runs.append(r)
+        left -= set(r)
+    vs = ob.data.vertices
+    try:
+        e = json.loads(ob.get("cd_seg_ends", "{}")).get(seg)
+    except Exception:
+        e = None
+    cur = Vector((e[0][0], 0.0, e[0][1])) if e else vs[runs[0][0]].co.copy()
+    out = []
+    while runs:
+        best = None
+        for ri, r in enumerate(runs):
+            for rev in (False, True):
+                head = r[-1] if rev else r[0]
+                d = (vs[head].co - cur).length
+                if best is None or d < best[0]:
+                    best = (d, ri, rev)
+        _, ri, rev = best
+        r = runs.pop(ri)
+        if rev:
+            r = r[::-1]
+        out += r
+        cur = vs[r[-1]].co.copy()
+    return out
 
 
 def orient_chain(ob, seg, chain):

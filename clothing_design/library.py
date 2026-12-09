@@ -170,7 +170,7 @@ def _sides(m, fit, half, hem_half, L, arm_d):
     capped so an unusually small waist never pinches the cloth."""
     z, g, _ = _measurements(m)
     f = _fig(m)
-    L_w = z["shoulder"] + SHELF - z["waist"]
+    L_w = z["shoulder"] + _shelf(m) - z["waist"]
     if f["shape_waist"] and L > L_w + 0.05 and L_w > arm_d + 0.04:
         waist_half = g["waist"] * 0.5 * (1.0 + fit) * 0.5 + 0.010
         waist_half = max(waist_half, min(half, hem_half) - 0.022)
@@ -197,6 +197,63 @@ def _hem_half(m, fit, half, length_to):
 SHELF = 0.040   # how far the top of the shoulder sits above the arm joint
 
 
+def _shelf(m):
+    """How far the shoulder seam's neck end really rests above the shoulder
+    landmark: the height where the body, side to side, narrows to the
+    neckline. SHELF (4 cm) is right for an ordinary trapezius, but The Beast's
+    rises to 10.6 cm: tops were placed 7 cm low, and stitching hoisted them
+    onto the shoulder and up off the hip. Never less than SHELF, so ordinary
+    bodies keep the placement they had."""
+    v = m.get("_cd_shelf")
+    if v is not None:
+        return v
+    v = SHELF
+    try:
+        f = _fig(m)
+        x_ref = _neck_half(avatar.neck_girth(m), f["neck_front"], f["neck_back"], 1.12)
+        z0 = avatar.z_of(m, "shoulder")
+        zz = z0
+        while zz < z0 + 0.20:
+            r = 0.5 * (avatar.radius_at(m, zz, math.pi * 0.5) + avatar.radius_at(m, zz, -math.pi * 0.5))
+            if r < x_ref:
+                break
+            zz += 0.004
+        v = min(max(SHELF, zz - z0), 0.16)
+    except Exception:
+        v = SHELF
+    m["_cd_shelf"] = v
+    return v
+
+
+def _surface_drop(m, z_top, z_bot):
+    """Length down the body from z_top to z_bot, measured over the front and
+    back centre lines (their mean), never less than the vertical drop. A chest
+    and belly as full as The Beast's take 8 cm more cloth than the straight
+    drop a top used to be cut to."""
+    if z_top <= z_bot:
+        return 0.0
+    try:
+        fwd, _ = avatar.basis(m.get("facing") or '-Y')
+        n = 48
+        out = []
+        for th, sgn in ((0.0, 1.0), (math.pi, -1.0)):
+            prev, tot = None, 0.0
+            for i in range(n + 1):
+                zz = z_bot + (z_top - z_bot) * i / n
+                c = avatar.center_at(m, zz)
+                p = (c.dot(fwd) + sgn * avatar.radius_at(m, zz, th), zz)
+                if prev is not None:
+                    tot += math.hypot(p[0] - prev[0], p[1] - prev[1])
+                prev = p
+            out.append(tot)
+        return max(z_top - z_bot, sum(out) / len(out))
+    except Exception:
+        return z_top - z_bot
+
+
+SURFACE_EASE = 0.02   # drape below the body line, on top of the surface length
+
+
 def _bodice(m, fit, length_to, neck_depth, neck_half, arm_d, sh_x, sh_drop=0.050,
             hem_half=None, split_hem=False, hem_dip=0.0, split_neck=False,
             scye_x=None, extra_len=0.0):
@@ -206,7 +263,9 @@ def _bodice(m, fit, length_to, neck_depth, neck_half, arm_d, sh_x, sh_drop=0.050
     half = w * 0.5
     scye_x = half if scye_x is None else scye_x
     hem_half = _hem_half(m, fit, half, length_to) if hem_half is None else hem_half
-    L = max(z["shoulder"] + SHELF - z[length_to], 0.12) + 0.03 + f["top_extra"] + extra_len
+    L = max(z["shoulder"] + _shelf(m) - z[length_to], 0.12) + 0.03 + f["top_extra"] + extra_len
+    # never shorter than the body is long over the chest and belly
+    L = max(L, _surface_drop(m, z["shoulder"] + _shelf(m), z[length_to]) + SURFACE_EASE + extra_len)
 
     armhole_L = patterns.bezier((scye_x, -arm_d), (scye_x, -arm_d * 0.45),
                                 (sh_x + 0.035, -sh_drop - 0.02), (sh_x, -sh_drop), 12)
@@ -291,7 +350,7 @@ def _draft_top(m, fit, sleeveless=False, sh_ext=1.0):
         z_armpit = Vector(lp["p0"]).z - lp.get("rad_root", biceps_r)
     else:
         z_armpit = z["chest"]
-    anat = (z["shoulder"] + SHELF) - z_armpit + 0.03
+    anat = (z["shoulder"] + _shelf(m)) - z_armpit + 0.03
 
     # The armhole has to measure the arm root it is sewn around, and it is
     # allowed to drop below the armpit to get there - but only so far. Left
@@ -306,7 +365,8 @@ def _draft_top(m, fit, sleeveless=False, sh_ext=1.0):
                   need, 0.0, 0.05)
     scye_x = half + scye
     ah = 2.0 * _armhole_len(scye_x, sh_x, arm_d, sh_drop)
-    return dict(neck_half=neck_half, df=df, db=db, arm_d=arm_d, sh_x=sh_x,
+    return dict(reach=_underarm_reach(m, z["shoulder"] + _shelf(m) - arm_d),
+                neck_half=neck_half, df=df, db=db, arm_d=arm_d, sh_x=sh_x,
                 sh_drop=sh_drop, half=half, scye_x=scye_x, armhole=ah,
                 biceps=biceps, biceps_r=biceps_r,
                 sleeve_hem=f["sleeve_hem"], tee_sleeve=f["tee_sleeve"],
@@ -331,6 +391,43 @@ FLARE_LEN = 1.0    # extra length for a sleeve widened to clear the hand
 LONG_SLEEVE = 1.0  # long sleeve against the arm
 
 
+WRIST_EASE = 0.03    # a long sleeve's underseam past the wrist
+
+
+def _underarm_reach(m, z_ua):
+    """Straight distance from the bodice's underarm point (where the sleeve's
+    underseam starts once sewn) to the wrist, in the sewing pose. None without
+    a forearm."""
+    try:
+        fl = m.get("limbs", {}).get("farm_l")
+        if not fl:
+            return None
+        _, side = avatar.basis(m.get("facing") or '-Y')
+        ua = avatar.center_at(m, z_ua) + side * avatar.radius_at(m, z_ua, math.pi * 0.5)
+        return (Vector(fl["p1"]) - ua).length
+    except Exception:
+        return None
+
+
+def _long_len(d, arm_total):
+    """A long sleeve's underseam. It was the whole arm, shoulder joint to
+    wrist, but it is sewn from the armpit: where the armhole is deep (The
+    Beast's sits 26 cm under the shoulder line) that left 15 cm past the
+    wrist, the cuff came down over the hand and thumb and little finger came
+    through it. Now never longer than armpit to wrist, plus WRIST_EASE."""
+    L = arm_total * LONG_SLEEVE * _flare_extra(d)
+    r = d.get("reach")
+    if r:
+        L = min(L, r + WRIST_EASE)
+    return max(0.20, L)
+
+
+def _is_long(d, length, arm_total):
+    """Whether a sleeve this long runs to the wrist."""
+    r = d.get("reach")
+    return bool(arm_total) and (length > arm_total * 0.9 or (r and length >= r * 0.95))
+
+
 ELBOW_HEM = 1.0      # an elbow sleeve's hem against its width at the cap
 SLEEVE_SHORT = 0.28   # a short sleeve, as a fraction of the whole arm
 SLEEVE_ELBOW = 0.55   # just past the elbow
@@ -350,7 +447,7 @@ def _sleeve_len(spec, default, d, arm_total):
     if spec == "elbow":
         return max(0.14, arm * SLEEVE_ELBOW) if arm else 0.28
     if spec == "long":
-        return max(0.20, arm * LONG_SLEEVE * _flare_extra(d))
+        return _long_len(d, arm)
     raise ValueError("unknown sleeve length %r" % spec)
 
 
@@ -396,7 +493,7 @@ def _sleeve(d, fit, length, width_ease=1.06, straight=False, palm_ease=PALM_EASE
     # than the palm (Mao: 0.92x) and the hand's collision flung the sleeve
     # off the arm. 1.3x is the margin the bundled bodies already have.
     palm, arm_total = d.get("palm"), d.get("arm_total") or 0.0
-    if palm and arm_total and length > arm_total * 0.9:
+    if palm and _is_long(d, length, arm_total):
         hw = max(hw, palm * palm_ease)
     elif straight:
         # a sleeve ending at the elbow is cut straight: tapered to the cuff of
@@ -426,7 +523,7 @@ def preset_tshirt(m, fit=0.14, sleeve_len=None, length_to="hip"):
     sl = _sleeve_len(sleeve_len, d["tee_sleeve"], d, arm_total)
     sleeve, cw, cap_h = _sleeve(d, fit, sl, straight=(sleeve_len == "elbow"),
                                 palm_ease=PALM_EASE_CLOSE if sleeve_len == "long" else PALM_EASE)
-    body_h = (z["shoulder"] + SHELF - info["L"] * 0.5 - m["zmin"]) / m["height"]
+    body_h = (z["shoulder"] + _shelf(m) - info["L"] * 0.5 - m["zmin"]) / m["height"]
     # limb pieces are placed by their centre, so drop the sleeve until its cap
     # apex meets the shoulder joint
     sleeve_h = _sleeve_height(cap_h, sl, arm_total)
@@ -465,7 +562,7 @@ def preset_tank(m, fit=0.10, length_to="hip"):
                           sh_drop=d["sh_drop"])
     back, _ = _bodice(m, fit, length_to, d["db"], d["neck_half"], d["arm_d"], d["sh_x"], scye_x=d.get("scye_x"),
                       sh_drop=d["sh_drop"])
-    body_h = (z["shoulder"] + SHELF - info["L"] * 0.5 - m["zmin"]) / m["height"]
+    body_h = (z["shoulder"] + _shelf(m) - info["L"] * 0.5 - m["zmin"]) / m["height"]
     pieces = [
         dict(name="Front", segs=front, anchor='TORSO_FRONT', height=body_h, ease=0.014),
         dict(name="Back",  segs=back,  anchor='TORSO_BACK',  height=body_h, ease=0.014),
@@ -906,7 +1003,7 @@ def preset_jumpsuit(m, fit=0.10, sleeve_len=0.17, length_to="ankle"):
     sleeve_h = _sleeve_height(cap_h, sleeve_len, arm_total)
     leg_total = sum(m.get("limbs", {}).get(k, {}).get("len", 0.0) for k in ("thigh_l", "calf_l"))
     leg_h = (L * 0.5) / leg_total if leg_total > 1e-6 else 0.25
-    body_h = (z["shoulder"] + SHELF - info["L"] * 0.5 - m["zmin"]) / m["height"]
+    body_h = (z["shoulder"] + _shelf(m) - info["L"] * 0.5 - m["zmin"]) / m["height"]
     fs, bs = -math.pi * 0.5, math.pi * 0.5
 
     pieces = [
@@ -990,7 +1087,7 @@ def preset_dress(m, fit=0.10, length_to="knee", flare=1.45, sleeve_len=0.0):
                           hem_half=hem_half)
     back, _ = _bodice(m, fit, length_to, d["db"], d["neck_half"], d["arm_d"], d["sh_x"], scye_x=d.get("scye_x"), sh_drop=d["sh_drop"],
                       hem_half=hem_half)
-    body_h = (z["shoulder"] + SHELF - info["L"] * 0.5 - m["zmin"]) / m["height"]
+    body_h = (z["shoulder"] + _shelf(m) - info["L"] * 0.5 - m["zmin"]) / m["height"]
     pieces = [
         dict(name="Front", segs=front, anchor='TORSO_FRONT', height=body_h, ease=0.020),
         dict(name="Back",  segs=back,  anchor='TORSO_BACK',  height=body_h, ease=0.020),
@@ -1027,7 +1124,9 @@ def _open_front(m, fit, d, length_to, overlap=0.02, close_to=None, extra_len=0.0
     f = _fig(m)
     half = g["chest"] * 0.5 * (1.0 + fit) * 0.5
     hem_half = _hem_half(m, fit, half, length_to)
-    L = max(z["shoulder"] + SHELF - z[length_to], 0.12) + 0.03 + f["top_extra"] + extra_len
+    L = max(z["shoulder"] + _shelf(m) - z[length_to], 0.12) + 0.03 + f["top_extra"] + extra_len
+    # never shorter than the body is long over the chest and belly
+    L = max(L, _surface_drop(m, z["shoulder"] + _shelf(m), z[length_to]) + SURFACE_EASE + extra_len)
     arm_d, sh_x, sh_drop = d["arm_d"], d["sh_x"], d["sh_drop"]
     scye_x = d.get("scye_x", half)
     nh = d["neck_half"]
@@ -1089,10 +1188,10 @@ def preset_jacket(m, fit=0.12, length_to="hip", sleeve_len=None, closed_front=Tr
     arm_total = sum(m.get("limbs", {}).get(k, {}).get("len", 0.0) for k in ("arm_l", "farm_l"))
     # cut past the wrist: a long sleeve takes up several centimetres bunching
     # over the elbow, so one drafted to the arm's length settles short of it
-    sl = _sleeve_len(sleeve_len, max(0.20, arm_total * LONG_SLEEVE * _flare_extra(d)), d, arm_total)
+    sl = _sleeve_len(sleeve_len, _long_len(d, arm_total), d, arm_total)
     sleeve, cw, cap_h = _sleeve(d, fit, sl, straight=(sleeve_len == "elbow"))
     sh = _sleeve_height(cap_h, sl, arm_total)
-    body_h = (z["shoulder"] + SHELF - L * 0.5 - m["zmin"]) / m["height"]
+    body_h = (z["shoulder"] + _shelf(m) - L * 0.5 - m["zmin"]) / m["height"]
     # Each half is centred on its own bounding box (patterns.py), so with no
     # spin both halves sat on the centre front, crossed over each other: the
     # left half's centre edge started on the right of the body. Sewing the
@@ -1173,7 +1272,7 @@ def preset_coat(m, fit=0.14, length_to="knee", sleeve_len=None):
     hip_half = g["hip"] * 0.5 * (1.0 + fit) * 0.5
     hem_half = hip_half * COAT_FLARE
     # closed down to just below the hip, open over the legs like a real coat
-    close_to = z["shoulder"] + SHELF - z["hip"] + COAT_VENT
+    close_to = z["shoulder"] + _shelf(m) - z["hip"] + COAT_VENT
     left, right, L, half, overlap = _open_front(m, fit, d, length_to, overlap=0.0, close_to=close_to,
                                                 extra_len=COAT_EXTRA)
     # widen the fronts' hem to the coat's flare (the jacket's hem is cut to the hip)
@@ -1188,13 +1287,13 @@ def preset_coat(m, fit=0.14, length_to="knee", sleeve_len=None):
             out.append((n, [Vector(p) for p in pts]))
         return out
     left, right = flare(left, 1.0), flare(right, -1.0)
-    vent_from = z["shoulder"] + SHELF - z["hip"] + COAT_VENT
+    vent_from = z["shoulder"] + _shelf(m) - z["hip"] + COAT_VENT
     back_l, back_r, info = _back_halves(m, fit, d, length_to, hem_half, vent_from, COAT_EXTRA)
     arm_total = sum(m.get("limbs", {}).get(k, {}).get("len", 0.0) for k in ("arm_l", "farm_l"))
-    sl = _sleeve_len(sleeve_len, max(0.20, arm_total * LONG_SLEEVE * _flare_extra(d)), d, arm_total)
+    sl = _sleeve_len(sleeve_len, _long_len(d, arm_total), d, arm_total)
     sleeve, cw, cap_h = _sleeve(d, fit, sl, straight=(sleeve_len == "elbow"))
     sh = _sleeve_height(cap_h, sl, arm_total)
-    body_h = (z["shoulder"] + SHELF - L * 0.5 - m["zmin"]) / m["height"]
+    body_h = (z["shoulder"] + _shelf(m) - L * 0.5 - m["zmin"]) / m["height"]
     off = _arc_angle(m, z["chest"], half * 0.5)
     pieces = [
         dict(name="Front_L", segs=left,  anchor='TORSO_FRONT', height=body_h, ease=0.036, spin=off),
@@ -1283,7 +1382,7 @@ def preset_corset(m, fit=-0.02, top_to="underarm", length_to="hip"):
     top, waist and hip, with the waist cinched; use a stiff fabric."""
     z, g, _ = _measurements(m)
     d = _draft_top(m, max(fit, 0.0), sleeveless=True)
-    top_z = z["shoulder"] + SHELF - d["arm_d"] - 0.025
+    top_z = z["shoulder"] + _shelf(m) - d["arm_d"] - 0.025
     underbust = top_to == "underbust"
     man = m.get("figure", m.get("figure_auto")) == 'MAN'
     arm0 = m.get("limbs", {}).get("arm_l")
@@ -1556,7 +1655,7 @@ def _hood_pieces(m, z, ng, nh, dfh, dbh):
         # (to the crown of the head itself: the avatar's top can be hair or
         # ears - 5 cm higher on Hanka - and the extra cloth caved in)
         crown = head.get("z_lo", m["zmax"] - head["len"]) + head["len"]
-        hood_h = max(hood_h, (crown - (z["shoulder"] + SHELF)) * HOOD_RISE)
+        hood_h = max(hood_h, (crown - (z["shoulder"] + _shelf(m))) * HOOD_RISE)
     head_h = (z["neck"] + ng * 0.30 - m["zmin"]) / m["height"]
     face_top = 0.0
     if head and "center" in head:
@@ -1565,7 +1664,7 @@ def _hood_pieces(m, z, ng, nh, dfh, dbh):
         # from the neck alone it ended at the temples on an anime head and
         # the hood slid off the back (Hanka)
         fwd, _side = avatar.basis(m.get("facing", '-Y'))
-        c0 = avatar.center_at(m, z["shoulder"] + SHELF)
+        c0 = avatar.center_at(m, z["shoulder"] + _shelf(m))
         front = Vector(head["center"]).dot(fwd) + head["depth"] * 0.5
         # a nose that stands out of the face (avatar.head_size's "brow"):
         # the head's front is its tip, and a brim drafted to it stood out
@@ -1583,7 +1682,7 @@ def _hood_pieces(m, z, ng, nh, dfh, dbh):
         # the head's side outline in the draft's frame (origin at the
         # neckline's centre, X forward, Y up), for the crown to clear
         hc = Vector(head["center"])
-        sil = (hc.dot(fwd) - c0.dot(fwd), hc.z - (z["shoulder"] + SHELF),
+        sil = (hc.dot(fwd) - c0.dot(fwd), hc.z - (z["shoulder"] + _shelf(m)),
                head["depth"] * 0.5, head["len"] * 0.5, HOOD_EASE + 0.01)
         # not on a head with no scalp (it has a closed proxy): Mao's crown
         # closed with the plain curve (3 stitches open, at the neckline) and
@@ -1603,7 +1702,7 @@ def _hood_pieces(m, z, ng, nh, dfh, dbh):
         # trapezius) made his hood 1.66x his head's depth at the chin (the
         # others 0.8-1.1x) and the face edges met over his face; held, 1.28x
         # The other seven avatars' hoods stay as they were, point for point
-        hcf, hcz = hc.dot(fwd) - c0.dot(fwd), hc.z - (z["shoulder"] + SHELF)
+        hcf, hcz = hc.dot(fwd) - c0.dot(fwd), hc.z - (z["shoulder"] + _shelf(m))
         fit = (hcz - head["len"] * 0.5, hcf - head["depth"] * (0.5 + HOOD_BACK_ROOM), face_top)
     hood_l = _hood(hood_f, hood_b, hood_h, False, hood_span, HOOD_PEAK, face_top, sil, fit)
     hood_r = _hood(hood_f, hood_b, hood_h, True, hood_span, HOOD_PEAK, face_top, sil, fit)
@@ -1624,14 +1723,14 @@ def preset_hoodie(m, fit=0.20, length_to="hip", sleeve_len=None):
     arm_total = sum(m.get("limbs", {}).get(k, {}).get("len", 0.0) for k in ("arm_l", "farm_l"))
     # cut past the wrist: a long sleeve takes up several centimetres bunching
     # over the elbow, so one drafted to the arm's length settles short of it
-    sl = _sleeve_len(sleeve_len, max(0.20, arm_total * LONG_SLEEVE * _flare_extra(d)), d, arm_total)
+    sl = _sleeve_len(sleeve_len, _long_len(d, arm_total), d, arm_total)
     sleeve, cw, cap_h = _sleeve(d, fit, sl, straight=(sleeve_len == "elbow"))
     sh = _sleeve_height(cap_h, sl, arm_total)
     # a short or elbow sleeve is laid close to the arm like a T-shirt's: at
     # the long sleeve's 34 mm, with no forearm and hand to hold it, Manuka's
     # elbow sleeves rode up and stayed open underneath
-    s_ease = HOODIE_SLEEVE_EASE if sl > arm_total * 0.9 or not arm_total else SHORT_SLEEVE_EASE
-    body_h = (z["shoulder"] + SHELF - info["L"] * 0.5 - m["zmin"]) / m["height"]
+    s_ease = HOODIE_SLEEVE_EASE if _is_long(d, sl, arm_total) or not arm_total else SHORT_SLEEVE_EASE
+    body_h = (z["shoulder"] + _shelf(m) - info["L"] * 0.5 - m["zmin"]) / m["height"]
     hood_l, hood_r, head_h = _hood_pieces(m, z, ng, nh, dfh, dbh)
     pieces = [
         dict(name="Front", segs=front, anchor='TORSO_FRONT', height=body_h, ease=0.036, loose=True),
@@ -1726,7 +1825,7 @@ def preset_cape(m, fit=0.10, length_to="knee", arms=True):
     nh = d["neck_half"] * 1.12
     dfh, dbh = d["df"] * 1.15, d["db"] * 1.3
     sh_x, sh_drop, arm_d = d["sh_x"], d["sh_drop"], d["arm_d"]
-    top = z["shoulder"] + SHELF
+    top = z["shoulder"] + _shelf(m)
     L = max(0.20, top - z[length_to])
     if z[length_to] < z["hip"] - 0.05:
         # past the hip it settles shorter, like the coat (Hanka's knee-length

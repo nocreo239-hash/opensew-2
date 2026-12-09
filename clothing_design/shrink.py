@@ -57,9 +57,17 @@ class Cover:
     or None where no cloth covers it; and edge, how far the covering cloth is
     from the nearest hem or opening."""
 
-    def __init__(self, context, body, garments):
+    def __init__(self, context, body, garments, away=None):
+        """away: a BVH of the avatar, when body is itself a garment. Cloth
+        normals point either way (8% of a sewn t-shirt faced the body), so
+        each is turned to point away from the skin first."""
         self.body = body
         bco, bno, _, _ = _evaluated_world(context, body)
+        if away is not None:
+            for i, p in enumerate(bco):
+                loc, _, _, _ = away.find_nearest(p)
+                if loc is not None and (p - loc).dot(bno[i]) < 0:
+                    bno[i] = -bno[i]
         self.n = len(bco)
         self.normals = bno
         verts, tris, edge_pts = [], [], []
@@ -118,6 +126,96 @@ class Cover:
         (within max_gap), and far enough from every hem and opening that no
         pose shows them."""
         return [g is not None and g <= max_gap and e >= margin for g, e in zip(self.gap, self.edge)]
+
+
+# ---------------------------------------------------------------- garments
+#
+# The same for a garment worn under another (a t-shirt under a jacket): what
+# the outer layers cover is hidden by a Mask modifier, the way an avatar's
+# skin is cut away under its clothes in VRChat. It is only hidden: the whole
+# garment is still simulated and collided with (sim.DISPLAY_MODS), and the FBX
+# export, which writes the garment as shown, leaves those polygons out.
+
+HIDE_GROUP = "CD_HiddenUnder"
+HIDE_MOD = "CD_HiddenUnder"
+
+
+# The Mask drops every face that touches a hidden vertex, so a hidden patch
+# opens a ring wider than what is covered: on The Beast, holes in the t-shirt
+# showed skin just under the jacket's hem. Each ring peeled off the hidden
+# set keeps one more row of faces round it.
+HIDE_ERODE = 2
+
+
+def _erode(me, hidden, rings):
+    """hidden with `rings` rings of vertices taken off its border."""
+    if rings <= 0 or not any(hidden):
+        return hidden
+    nb = [[] for _ in range(len(me.vertices))]
+    for e in me.edges:
+        a, b = e.vertices
+        nb[a].append(b); nb[b].append(a)
+    h = list(hidden)
+    for _ in range(rings):
+        h = [x and all(h[j] for j in nb[i]) for i, x in enumerate(h)]
+    return h
+
+
+def _clear_hidden(g):
+    m = g.modifiers.get(HIDE_MOD)
+    if m is not None:
+        g.modifiers.remove(m)
+    vg = g.vertex_groups.get(HIDE_GROUP)
+    if vg is not None:
+        g.vertex_groups.remove(vg)
+
+
+def hide_covered(context, on=True):
+    """Hide, on every garment, what the garments over it cover; with on=False
+    (or nothing over it) show it whole again. Returns [(garment, hidden, of)]."""
+    from . import avatar as _av
+    from . import sim as _sim
+    scn = context.scene
+    gs = [o for o in scn.objects
+          if o.type == 'MESH' and o.cd.is_garment and o.data and len(o.data.vertices)]
+    away = None
+    if scn.cd.avatar is not None:
+        try:
+            away = _av.body_bvh(context, scn.cd.avatar)
+        except Exception:
+            away = None
+    out = []
+    for g in gs:
+        over = [o for o in gs if o.cd.layer > g.cd.layer]
+        if not on or not over:
+            _clear_hidden(g)
+            continue
+        # measured on the cage (no subdivision, thickness or old mask), so
+        # its vertices are the mesh's own
+        with _sim.cages_only([g]):
+            context.view_layer.update()
+            cover = Cover(context, g, over, away=away)
+        if cover.n != len(g.data.vertices):
+            continue
+        hidden = _erode(g.data, cover.hidden(), HIDE_ERODE)
+        n = sum(hidden)
+        if not n:
+            _clear_hidden(g)
+            out.append((g, 0, cover.n))
+            continue
+        vg = g.vertex_groups.get(HIDE_GROUP) or g.vertex_groups.new(name=HIDE_GROUP)
+        vg.remove(list(range(len(g.data.vertices))))
+        vg.add([i for i, h in enumerate(hidden) if h], 1.0, 'REPLACE')
+        m = g.modifiers.get(HIDE_MOD)
+        if m is None:
+            m = g.modifiers.new(HIDE_MOD, 'MASK')
+        m.mode = 'VERTEX_GROUP'
+        m.vertex_group = HIDE_GROUP
+        m.invert_vertex_group = True
+        m.show_viewport = m.show_render = True
+        _sim.order_modifiers(g)
+        out.append((g, n, cover.n))
+    return out
 
 
 def shrink_key(body, cover, name, clearance=CLEARANCE, max_pull=MAX_PULL, smooth=2):

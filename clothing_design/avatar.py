@@ -836,6 +836,26 @@ def measure(context, ob=None, force=False):
         if zcr is not None and zw is not None and zw > zcr + 0.10:
             best_z, best_g = None, -1.0
             z = zcr + 0.02
+            # The thigh joint is not the crotch: on The Beast's rig it sits
+            # 11 cm above it, and the seat is fullest 9 cm below the joint
+            # (girth 127 cm there against 120 at the joint). Look down
+            # through the slices that are still one ring round the body for a
+            # seat that peaks and narrows again below; only then start there,
+            # so tops cut "to the hip" reach it. Where the girth just keeps
+            # growing downward that is two thighs touching (Nora, Theo), not
+            # the seat, and the joint stays the lower bound.
+            floor = zcr - 0.12
+            zz, best, g_best, peaked = z, z, girth_at(m, z), False
+            while zz - 0.01 > floor and slice_ok(m, zz - 0.01, min_cover=0.90):
+                zz -= 0.01
+                gz = girth_at(m, zz)
+                if gz > g_best:
+                    best, g_best = zz, gz
+                elif gz < g_best - 0.004:
+                    peaked = True
+                    break
+            if peaked:
+                z = best
             while z < zw - 0.05:
                 g = girth_at(m, z)
                 if g > best_g:
@@ -853,7 +873,12 @@ def measure(context, ob=None, force=False):
     m["facing"] = scn.cd.facing
     m["figure_auto"] = figure_guess(m)
     m["key"] = key
-    scn["cd_measure"] = json.dumps(m)
+    try:
+        scn["cd_measure"] = json.dumps(m)
+    except AttributeError:
+        # called from a panel's draw (the timeline playing changes the frame,
+        # so the key): Blender forbids writing there; the cache still has it
+        pass
     _CACHE["key"] = key; _CACHE["data"] = m
     return m
 
@@ -1154,6 +1179,7 @@ def _body_head_proxy(context, ob):
     context.scene.collection.objects.link(px)
     px.hide_render = True
     px.display_type = 'WIRE'
+    _hide_proxy(context, px)
     hb = rig.humanoid_map(arm).get("head")
     if hb is not None:
         mw = px.matrix_world.copy()
@@ -1237,6 +1263,7 @@ def _nape_proxy(context, head, proxy, body):
     context.scene.collection.objects.link(ob)
     ob.hide_render = True
     ob.display_type = 'WIRE'
+    _hide_proxy(context, ob)
     if proxy.parent is not None:
         mw = ob.matrix_world.copy()
         ob.parent = proxy.parent
@@ -1290,6 +1317,7 @@ def _head_proxy(context, head, arm):
     context.scene.collection.objects.link(ob)
     ob.hide_render = True
     ob.display_type = 'WIRE'
+    _hide_proxy(context, ob)
     hb = next((b for b in arm.data.bones if rig.parse(b.name)[0] == "head"), None)
     if hb is not None:
         mw = ob.matrix_world.copy()
@@ -1408,6 +1436,66 @@ def _nonhuman_islands(context, ob):
     return out
 
 
+# Shading shells modelled into the body for VRChat (The Beast's "!FaceDarken":
+# a 28 cm panel 15 cm in front of his face that darkens it under a hood).
+# They are not body: they block the view of the face and catch hoods.
+OVERLAY_MATS = ("darken", "shadow", "overlay")
+OVERLAY_SUFFIX = "_CD_Overlays"
+
+
+def split_overlays(context, ob):
+    """Move the faces of the body that carry an overlay material into an
+    object of their own (same rig and modifiers), hidden: the body is then
+    measured, collided with and seen without them; the eye icon shows them
+    again. Returns the new object or None."""
+    import bpy
+    import bmesh
+    me = ob.data
+    slots = {i for i, m in enumerate(me.materials)
+             if m and any(k in m.name.lower() for k in OVERLAY_MATS)}
+    if not slots:
+        return None
+    faces = [p.index for p in me.polygons if p.material_index in slots]
+    if not faces or len(faces) > 0.05 * len(me.polygons):
+        return None
+    name = ob.name + OVERLAY_SUFFIX
+    ov = bpy.data.objects.get(name)
+    if ov is None:
+        ov = ob.copy()
+        ov.data = me.copy()
+        ov.name = name
+        ov.data.name = name
+        for c in ob.users_collection:
+            c.objects.link(ov)
+        keep_ov = set(faces)
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(ov.data)
+            bm.faces.ensure_lookup_table()
+            bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.index not in keep_ov], context='FACES')
+            bm.to_mesh(ov.data)
+        finally:
+            bm.free()
+        ov.cd.is_garment = False
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(me)
+        bm.faces.ensure_lookup_table()
+        bmesh.ops.delete(bm, geom=[bm.faces[i] for i in faces], context='FACES')
+        bm.to_mesh(me)
+    finally:
+        bm.free()
+    me.update()
+    ov["cd_overlay_of"] = ob.name
+    ov.hide_render = False
+    try:
+        ov.hide_set(True)
+    except Exception:
+        ov.hide_viewport = True
+    _BVH.clear()
+    return ov
+
+
 def collision_body(context, ob):
     """The body for cloth to collide with and garments to be laid against:
     the avatar itself, or when it has horns or ears modelled into it (or a
@@ -1418,7 +1506,8 @@ def collision_body(context, ob):
     import bpy
     import bmesh
     old = bpy.data.objects.get(BODY_PROXY)
-    if old is not None and old.get("cd_src") == ob.name:
+    if (old is not None and old.get("cd_src") == ob.name
+            and old.get("cd_src_n", len(ob.data.vertices)) == len(ob.data.vertices)):
         return old
     drop = _nonhuman_islands(context, ob)
     if _skull_dome(context, ob) is not None:
@@ -1444,10 +1533,22 @@ def collision_body(context, ob):
     finally:
         bm.free()
     px["cd_src"] = ob.name
+    px["cd_src_n"] = len(ob.data.vertices)    # the body changed (overlays split off): made again
     context.scene.collection.objects.link(px)
     px.hide_render = True
     px.display_type = 'WIRE'
+    _hide_proxy(context, px)
     return px
+
+
+def _hide_proxy(context, ob):
+    """Out of sight, still posed and colliding. Shown, its wireframe lies on
+    the skin and shows through any cloth a few mm off it: on The Beast it
+    looked like the elbows coming through the jacket sleeves."""
+    try:
+        ob.hide_set(True, view_layer=context.view_layer)
+    except Exception:
+        pass
 
 
 _BVH = {}

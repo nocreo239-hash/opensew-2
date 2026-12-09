@@ -116,6 +116,20 @@ def _locked(context, garment):
     return False
 
 
+def _hide_under_update(self, context):
+    try:
+        from . import shrink
+        shrink.hide_covered(context, on=self.hide_under_layers)
+    except Exception as e:
+        print("[clothing_design] hide under layers failed:", e)
+
+
+def _flip_update(self, context):
+    if not _MUTE and self.auto_flip:
+        self["auto_flip"] = False       # raw write: one rebuild, below
+    _resync(self, context)
+
+
 def _resync(self, context):
     """Live-update the 3D garment when an arrangement value changes."""
     if _MUTE or context.scene is None or not context.scene.cd.live_sync:
@@ -139,8 +153,12 @@ class CDSeam(PropertyGroup):
     seg_a:  StringProperty(default="")
     obj_b:  PointerProperty(type=bpy.types.Object)
     seg_b:  StringProperty(default="")
-    flip:   BoolProperty(default=False, description="Reverse the pairing direction",
-                         update=_resync)
+    # Pressing Flip did nothing while Auto Direction was on (the default): the
+    # direction was worked out again on every rebuild. Flip from the UI now
+    # turns Auto Direction off for that seam; code writes it inside muted().
+    flip:   BoolProperty(default=False, description="Reverse the pairing direction "
+                         "(turns Auto Direction off for this seam)",
+                         update=_flip_update)
     auto_flip: BoolProperty(default=True, name="Auto Direction",
                             description="Work the stitch direction out from the arrangement. "
                                         "Turn off to use the Flip setting as given")
@@ -150,6 +168,21 @@ class CDSeam(PropertyGroup):
                                      "segment's verts stop one short of the next segment, so a "
                                      "seam paired end to start sews one row off (about 18 mm)",
                          update=_resync)
+    # free sewing (Marvelous Designer's Free Sewing): each side can be a part
+    # of its edge, as a share of the edge's length from its start. Several
+    # seams on parts of one edge sew it to several edges (N:1)
+    # Fold Angle (MD): the seam is pressed to this angle - a collar turned
+    # down, a lapel rolled back. Positive folds outward, negative toward the body
+    fold_angle: FloatProperty(name="Fold Angle", default=0.0, min=-3.1416, max=3.1416, unit='ROTATION',
+                              description="Angle the seam is pressed to (0 = no fold). Positive folds "
+                                          "outward, negative toward the body. Used by Newton",
+                              update=_resync)
+    fold_strength: FloatProperty(name="Fold Strength", default=1.0, min=0.0, max=10.0,
+                                 description="How firmly the fold holds", update=_resync)
+    a_from: FloatProperty(name="A From", default=0.0, min=0.0, max=1.0, subtype='FACTOR', update=_resync)
+    a_to:   FloatProperty(name="A To", default=1.0, min=0.0, max=1.0, subtype='FACTOR', update=_resync)
+    b_from: FloatProperty(name="B From", default=0.0, min=0.0, max=1.0, subtype='FACTOR', update=_resync)
+    b_to:   FloatProperty(name="B To", default=1.0, min=0.0, max=1.0, subtype='FACTOR', update=_resync)
 
 
 def apply_piece_scale(ob):
@@ -202,6 +235,21 @@ class CDObject(PropertyGroup):
                             description="Layering order. A garment collides with the body and "
                                         "with every garment on a lower layer, so 0 is worn "
                                         "innermost")
+    # fabric of this garment for Newton (Sew, Sew All, Live Drape), as in a
+    # Marvelous Designer fabric: its own preset or the scene's values
+    garment_fabric: EnumProperty(
+        items=[('SCENE', "Scene Fabric", "Use the Fabric And Simulation values")] + FABRICS,
+        name="Fabric", default='SCENE',
+        description="This garment's fabric. Bending sets how many folds it makes; "
+                    "a running Live Drape picks the change up")
+    shrink_w:   FloatProperty(name="Shrink Width", default=0.0, min=-0.3, max=0.3, subtype='FACTOR',
+                              description="Take the fabric in across the pattern (its X): "
+                                          "0.05 = 5% narrower once simulated, negative eases it out")
+    shrink_h:   FloatProperty(name="Shrink Length", default=0.0, min=-0.3, max=0.3, subtype='FACTOR',
+                              description="Take the fabric in along the pattern (its Y)")
+    pressure:   FloatProperty(name="Pressure", default=0.0, min=0.0, max=6.0,
+                              description="Marvelous Designer's Pressure: push the garment out from inside, "
+                                          "for padded or inflated pieces (a pillow, a puffer). 0 = none")
     garment:    StringProperty(default="Garment")
     anchor:     EnumProperty(items=ANCHORS, default='TORSO_FRONT', update=_resync)
     height:     FloatProperty(name="Height", default=0.5, min=-0.5, max=1.5,
@@ -237,6 +285,15 @@ class CDObject(PropertyGroup):
                               update=_resync)
     shift:      FloatVectorProperty(name="Shift", size=3, default=(0, 0, 0), subtype='TRANSLATION',
                                     description="Extra world-space offset", update=_resync)
+    strengthen: FloatProperty(name="Strengthen", default=1.0, min=0.1, max=50.0,
+                              description="Make this piece firmer (an interlining, as in a collar or "
+                                          "placket): stretch and bending are multiplied by this. Newton")
+    twin:       PointerProperty(type=bpy.types.Object, name="Linked Twin",
+                                description="Symmetric twin piece (Mirror): an edit to this piece's "
+                                            "outline, darts or internal lines is made to the twin as well")
+    turn:       FloatVectorProperty(name="Rotation", size=3, default=(0, 0, 0), subtype='EULER',
+                                    description="Turn the placed piece round its own centre (R in "
+                                                "Select Piece), after Spin and Shift", update=_resync)
     seg_order:  StringProperty(default="")   # comma separated segment names, creation order
     dome_origin: FloatVectorProperty(name="Head Origin", size=2, default=(0.0, 0.0),
                                      description="On a head anchor: where the neck point "
@@ -282,6 +339,17 @@ class CDScene(PropertyGroup):
     draw_snap:   FloatProperty(name="Snap", default=0.01, min=0.0, max=0.5, unit='LENGTH',
                                description="Grid the Draw Pattern tool snaps to. 0 = off; "
                                            "holding Ctrl while drawing inverts it")
+    dart_width: FloatProperty(name="Dart Width", default=0.04, min=0.01, max=0.3, unit='LENGTH',
+                              description="Width at the edge of a dart cut with D in Edit Pattern")
+    dart_depth: FloatProperty(name="Dart Depth", default=0.10, min=0.02, max=0.6, unit='LENGTH',
+                              description="How far into the piece a dart cut with D in Edit Pattern reaches")
+    show_pattern_overlay: BoolProperty(
+        name="Seam Lengths", default=True,
+        update=lambda self, context: __import__(__package__ + ".pattern_overlay",
+                                                fromlist=["_redraw"])._redraw(self, context),
+        description="In the front orthographic pattern view: colour each edge by its seam, show "
+                    "its length in cm, link sewn edges, and mark in red seams whose two sides "
+                    "differ by more than 5 mm")
     keep_off_body: BoolProperty(name="Keep Off Body", default=True,
                                 description="Push arranged panels out of the body before "
                                             "simulating, so nothing starts inside the mesh")
@@ -367,6 +435,11 @@ class CDScene(PropertyGroup):
                                                 "garment: the Unity installer gives it to Modular Avatar's "
                                                 "Mesh Cutter, which deletes that skin so it never pokes "
                                                 "through. Only the mask ships, never the body"))
+    hide_under_layers: BoolProperty(name="Hide Under Layers", default=True, update=_hide_under_update,
+                                    description=("Hide the part of each garment covered by the garments worn "
+                                                 "over it, so it never pokes through them (like skin cut away "
+                                                 "under clothes in VRChat). Only hidden: it is still simulated, "
+                                                 "and the export leaves those polygons out"))
     export_suffix: StringProperty(name="Bone Suffix", default="_OpenSew",
                                   description=("Added to every bone of the exported armature: Modular Avatar "
                                                "strips it when merging, and it keeps the outfit's bones from "

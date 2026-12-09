@@ -5,7 +5,7 @@
 # treats loose edges as sewing springs, so the panels stitch themselves together
 # during simulation the way real pattern pieces are sewn together.
 import bpy, bmesh, math, bisect
-from mathutils import Vector
+from mathutils import Vector, Matrix
 from . import avatar, patterns
 
 GARMENT_PREFIX = "CD_Garment_"
@@ -107,8 +107,78 @@ def _dir(fwd, side, th):
     return fwd * math.cos(th) + side * math.sin(th)
 
 
+PREFOLD_KEY = "cd_prefold_"     # ob["cd_prefold_<line>"]: degrees folded before simulating (+ outward)
+PREFOLD_GAP = 0.004
+
+
+def prefolds_of(ob):
+    """[(line points, degrees, side)] of the piece's lines folded into place."""
+    out = []
+    lines = dict(patterns.lines_of(ob))
+    for k in ob.keys():
+        if k.startswith(PREFOLD_KEY) and not k.endswith("_side"):
+            n = k[len(PREFOLD_KEY):]
+            a = float(ob[k])
+            if abs(a) > 0.5 and n in lines and len(lines[n]) >= 2:
+                out.append((lines[n], a, 1.0 if float(ob.get(k + "_side", 1.0)) >= 0 else -1.0))
+    return out
+
+
 def piece_transform(ob, m, fwd, side):
-    """Return f(Vector local) -> Vector world for one pattern piece."""
+    """Return f(Vector local) -> Vector world for one pattern piece, with its
+    lines' fold arrangement (Marvelous Designer's Fold Arrangement): the
+    part of the piece on one side of a line turned round the placed line by
+    its angle, so a cuff or a collar starts folded."""
+    f = _placed_transform(ob, m, fwd, side)
+    folds = prefolds_of(ob)
+    if not folds:
+        return f
+    for pts, ang, sd in folds:
+        f = _fold_about(f, pts, ang, sd, m)
+    return f
+
+
+def _fold_about(f, pts, ang, sd, m):
+    a2, b2 = pts[0], pts[-1]
+    d2 = b2 - a2
+    if d2.length < 1e-6:
+        return f
+    to3 = lambda q: Vector((q.x, 0.0, q.y))
+    A, B = f(to3(a2)), f(to3(b2))
+    k = B - A
+    if k.length < 1e-6:
+        return f
+    k.normalize()
+    mid2 = (a2 + b2) * 0.5
+    nrm2 = Vector((-d2.y, d2.x)).normalized() * sd          # towards the side that folds
+    M3 = f(to3(mid2))
+    v = f(to3(mid2 + nrm2 * 0.03)) - M3
+    # outward: away from the body's axis at that height
+    if m is not None:
+        c = avatar.center_at(m, M3.z)
+        o = Vector((M3.x - c.x, M3.y - c.y, 0.0))
+    else:
+        o = v.cross(k)
+    o = o.normalized() if o.length > 1e-9 else Vector((0.0, -1.0, 0.0))
+    turn_out = 1.0 if k.cross(v).dot(o) > 0 else -1.0
+    th = math.radians(max(-178.0, min(178.0, ang))) * turn_out
+    R = Matrix.Rotation(th, 3, k)
+    lift = o * PREFOLD_GAP * min(1.0, abs(ang) / 120.0) * (1.0 if ang > 0 else -1.0)
+
+    def g(p):
+        q = f(p)
+        rel = Vector((p.x, p.z)) - a2
+        s = (d2.x * rel.y - d2.y * rel.x) * sd
+        if s <= 0.0:
+            return q
+        dist = s / d2.length
+        w = min(1.0, dist / 0.02)
+        return A + R @ (q - A) + lift * (w * w * (3 - 2 * w))
+    return g
+
+
+def _placed_transform(ob, m, fwd, side):
+    """f(Vector local) -> Vector world, before any fold arrangement."""
     f = _piece_transform(ob, m, fwd, side)
     if ob.cd.anchor == 'FREE' or m is None:
         return f                     # matrix_world already carries the scale
@@ -116,8 +186,17 @@ def piece_transform(ob, m, fwd, side):
     # pattern is in the local XZ plane
     sx, sz = ob.scale.x, ob.scale.z
     if abs(sx - 1.0) < 1e-6 and abs(sz - 1.0) < 1e-6:
-        return f
-    return lambda p: f(Vector((p.x * sx, p.y, p.z * sz)))
+        g = f
+    else:
+        g = lambda p: f(Vector((p.x * sx, p.y, p.z * sz)))
+    turn = Vector(getattr(ob.cd, "turn", (0.0, 0.0, 0.0)))
+    if turn.length < 1e-6:
+        return g
+    # Rotation: the placed piece turned round where its centre lands
+    from mathutils import Euler
+    R = Euler(turn, 'XYZ').to_matrix()
+    c = g(Vector((0.0, 0.0, 0.0)))
+    return lambda p: R @ (g(p) - c) + c
 
 
 def _piece_transform(ob, m, fwd, side):
@@ -151,8 +230,33 @@ def _piece_transform(ob, m, fwd, side):
         _p, _r, _a = chain.sample(max(0.0, min(1.0, base_t)))
         r_ref = max(1e-4, _r + ease)
         taper = cd.taper
+        # A panel wider than the limb's girth (a wrap trouser, a sarong leg)
+        # would have both edges laid on the same circle, crossed through each
+        # other before the first frame; self-collision cannot undo a start that
+        # is already tangled. Laid as a spiral instead, each turn LAYER further
+        # out, the overlap starts as one layer over the other.
+        xs = [v.co.x * ob.scale.x for v in ob.data.vertices] if ob.type == 'MESH' else []
+        x0 = min(xs) if xs else 0.0
+        turn_len = 2.0 * math.pi * r_ref / max(1e-4, wrap)
+        spiral = bool(xs) and wrap >= 0.999 and (max(xs) - x0) > 0.92 * turn_len
+        LAYER = 0.022
+        # Two wide trouser legs, each a tube round its own leg, meet between the
+        # legs and would start through each other: each one's inner side is held
+        # on its own side of the body's middle plane (flattened against it).
+        mid_n = Vector((out.x, out.y, 0.0))
+        if side.dot(mid_n) < 0.0:
+            mid_n = -side.copy()
+        else:
+            mid_n = side.copy()
+        mid_d = mid_n.dot(c)
+        MID = 0.006
+        lpleat = _pleat_map(ob) if _line_pleated(ob) else None
 
         def limb_f(p):
+            sink = 0.0
+            if lpleat is not None:
+                px, sink = lpleat(p.x, p.z)
+                p = Vector((px, p.y, p.z))
             # past +-0.25 every vert used to land on one spot: a sleeve cap
             # above the shoulder joint and a cuff past the wrist were crushed
             t = max(-0.6, min(1.6, base_t + (-p.z) / chain.total))
@@ -166,7 +270,9 @@ def _piece_transform(ob, m, fwd, side):
             v = ax.cross(u)
             if v.dot(fwd) > 0.0:
                 v = -v
-            rr = r + ease
+            rr = r + ease - sink
+            if spiral:
+                rr += LAYER * (p.x - x0) / turn_len
             # A constant angular span keeps a sleeve from spiralling, but a
             # trouser leg's pattern already tapers with the limb, so following
             # the local radius is what keeps its top edge the drafted length.
@@ -180,6 +286,9 @@ def _piece_transform(ob, m, fwd, side):
                 tangent = -u * math.sin(spin) + v * math.cos(spin)
                 flat = pos + d0 * rr + tangent * p.x
                 wrapped = flat.lerp(wrapped, wrap)
+            dm = mid_n.dot(wrapped) - mid_d
+            if dm < MID:
+                wrapped = wrapped + mid_n * (MID - dm)
             return wrapped + shift
 
         return limb_f
@@ -191,7 +300,7 @@ def _piece_transform(ob, m, fwd, side):
 
     base_theta, xsign = TORSO_ANCHORS.get(cd.anchor, (0.0, 1.0))
     base_theta += cd.spin
-    pleat = _pleat_map(ob) if cd.pleats > 0 else None
+    pleat = _pleat_map(ob) if (cd.pleats > 0 or _line_pleated(ob)) else None
     clamp = math.radians(95.0)   # past this the panel leaves the body tangentially
                                  # instead of wrapping onto the opposite side
     # Above the shoulder joint the cross-section shrinks to the neck, so a panel
@@ -464,6 +573,11 @@ def _head_bvh(m, hc, half_w, z_min):
     return BVHTree.FromPolygons(verts, tris)
 
 
+def _line_pleated(ob):
+    from .pleats import has_pleats
+    return has_pleats(ob)
+
+
 def _pleat_map(ob):
     """Knife pleats for a piece: f(x, z) -> (x on the outside, inward depth).
 
@@ -476,6 +590,10 @@ def _pleat_map(ob):
     hem. The cloth's rest shape is this folded state, which is what keeps
     the pleats pressed through the simulation."""
     cd = ob.cd
+    if cd.pleats <= 0:
+        # pleats laid out with the Pleats tool (pleat lines on any piece)
+        from .pleats import line_pleat_map
+        return line_pleat_map(ob)
     n, a, gap = cd.pleats, cd.pleat_face, cd.pleat_gap
     xs = [v.co.x for v in ob.data.vertices]
     zs = [v.co.z for v in ob.data.vertices]
@@ -610,7 +728,7 @@ def _gather_pairs(seam, A, Bc, rev):
     sides = []
     for ob, chain in ((seam.obj_a, A), (seam.obj_b, Bc)):
         fp = None
-        if ob.cd.pleats > 0:
+        if ob.cd.pleats > 0 or _line_pleated(ob):
             idx = patterns.segment_verts(ob, seam.seg_a if ob is seam.obj_a and chain is A
                                          else seam.seg_b, seam.closed)
             if len(idx) == len(chain):
@@ -755,6 +873,33 @@ def is_locked(ob):
     return bool(ob.cd.sewn or any(m.type == 'ARMATURE' for m in ob.modifiers))
 
 
+def _keep_moved(context, g, pieces, report=None):
+    """A garment moved by hand in the 3D view (G) keeps where it was put.
+
+    The rebuild below lays every piece out from its own placement and resets
+    the garment object to the origin, so a garment dragged aside went back to
+    the middle on Arrange on Body. Its move is added to the pieces' Shift
+    first. Only the move: a rotation or scale is dropped (Spin turns a piece
+    round the body)."""
+    ob = bpy.data.objects.get(GARMENT_PREFIX + g)
+    if ob is None or ob.parent is not None:
+        return
+    t = ob.matrix_world.translation.copy()
+    rot = ob.matrix_world.to_3x3()
+    moved = t.length > 1e-5
+    turned = any(abs(rot[i][j] - (1.0 if i == j else 0.0)) > 1e-4 for i in range(3) for j in range(3))
+    if moved:
+        from . import props
+        with props.muted():
+            for p in pieces:
+                p.cd.shift = Vector(p.cd.shift) + t
+    if turned and report:
+        report({'WARNING'}, "%s: its rotation or scale is not kept on the body - use the pieces' "
+                            "Spin and Width/Length" % g)
+    if moved or turned:
+        ob.matrix_world.identity()
+
+
 def sync_garment(context, report=None, garment=None):
     """Rebuild the 3D garment from its pattern pieces."""
     scn = context.scene
@@ -764,6 +909,8 @@ def sync_garment(context, report=None, garment=None):
         if report:
             report({'WARNING'}, "No pattern pieces in garment '%s'" % g)
         return None
+
+    _keep_moved(context, g, pieces, report)
 
     m = avatar.measure(context)
     fwd, side = avatar.basis(scn.cd.facing)
@@ -811,8 +958,11 @@ def sync_garment(context, report=None, garment=None):
             continue
         if seam.obj_a.name not in vmaps or seam.obj_b.name not in vmaps:
             continue
-        A = _chain_bmverts(seam.obj_a, seam.seg_a, vmaps[seam.obj_a.name], seam.closed)
-        B = _chain_bmverts(seam.obj_b, seam.seg_b, vmaps[seam.obj_b.name], seam.closed)
+        va, vb = vmaps[seam.obj_a.name], vmaps[seam.obj_b.name]
+        A = [va[i] for i in patterns.seam_side(seam.obj_a, seam.seg_a, seam.closed,
+                                                seam.a_from, seam.a_to) if i in va]
+        B = [vb[i] for i in patterns.seam_side(seam.obj_b, seam.seg_b, seam.closed,
+                                                seam.b_from, seam.b_to) if i in vb]
         if len(A) < 2 or len(B) < 2:
             continue
         rev = seam.flip
@@ -856,7 +1006,11 @@ def sync_garment(context, report=None, garment=None):
         patterns.move_to_collection(ob, patterns.get_collection(context, patterns.GARMENT_COLL))
     ob.matrix_world.identity()
 
-    # keep modifiers, replace geometry
+    # keep modifiers, replace geometry; a simulated animation was of the old
+    # mesh and would hide the new one (or not fit it)
+    m = ob.modifiers.get("CD_AnimCache")
+    if m is not None:
+        ob.modifiers.remove(m)
     for mod in ob.modifiers:
         if mod.type == 'CLOTH':
             try:
@@ -871,6 +1025,11 @@ def sync_garment(context, report=None, garment=None):
     bm.to_mesh(ob.data)
     bm.free()
     ob.data.update()
+    try:
+        from . import sim as _sim
+        _sim.orient_outward(context, ob)      # each piece facing out (see there)
+    except Exception as e:
+        print("[clothing_design] orient_outward failed:", e)
     if not ob.data.materials:
         ob.data.materials.append(patterns.fabric_material())
     for p in ob.data.polygons:
