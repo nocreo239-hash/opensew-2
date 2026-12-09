@@ -322,6 +322,11 @@ def triangle_count(g, subdiv=0, thickness=False):
 MASK_SIZE = 1024
 
 
+# body vertices to hide besides what the rest pose says (a list of bool, or
+# None): skin under the cloth that comes out through it when the avatar moves
+EXTRA_HIDDEN = None
+
+
 def export_body_mask(context, filepath, garments, size=MASK_SIZE):
     """Next to the FBX: <name>_mask_<slot>.png, black where the avatar's body
     is hidden for good under the garments, and <name>.opensew.json naming the
@@ -333,6 +338,8 @@ def export_body_mask(context, filepath, garments, size=MASK_SIZE):
         return None
     cover = cd_shrink.Cover(context, av, garments)
     hidden = cover.hidden()
+    if EXTRA_HIDDEN is not None and len(EXTRA_HIDDEN) == len(hidden):
+        hidden = [a or b for a, b in zip(hidden, EXTRA_HIDDEN)]
     masks = cd_shrink.mask_images(av, hidden, size)
     base = os.path.splitext(filepath)[0]
     entries = []
