@@ -294,6 +294,7 @@ for g in order:
                      # the author's weights walk better, the transferred ones sit better
                      "mezcla": smooth_weights(ob, [{n: 0.5 * a.get(n, 0.0) + 0.5 * r.get(n, 0.0) for n in set(a) | set(r)}
                                                   for a, r in zip(table, robust)], iters=3)}
+
     log("  bind: %s; %d verts with no humanoid bone above theirs; keys after bind %d (%.1fs)" % (
         msg, unm, len(ob.data.shape_keys.key_blocks) - 1 if ob.data.shape_keys else 0, time.perf_counter() - t))
     rep.update(bind=msg, unmapped=unm, under=under_src)
@@ -308,39 +309,51 @@ for g in order:
     report["garments"][gname] = rep
 
 # ---------------------------------------------------------------- weights: pick by test
-def weight_score(ob):
-    """Lower is better: edge stretch and skin poking through in three poses."""
-    reset(dst_arm)
+def pose_scores(ob, arm, hm, m, body):
+    """Per pose (walk, arms up, sit), lower is better: edge stretch and skin
+    poking through."""
+    reset(arm)
     e = edges_of(ob)
     co = REFIT.world_coords(ctx, ob)
     L0 = np.linalg.norm(co[e[:, 0]] - co[e[:, 1]], axis=1)
-    s, parts = 0.0, []
+    out = []
     for pn in ("caminar", "brazos_arriba", "sentado"):
-        pose(dst_arm, hmB, mB, pn)
+        pose(arm, hm, m, pn)
         c = REFIT.world_coords(ctx, ob)
         st = (np.linalg.norm(c[e[:, 0]] - c[e[:, 1]], axis=1) / np.maximum(L0, 1e-6))[L0 >= 1e-3]   # not sub-mm stitching
-        bvh = REFIT.body_bvh(ctx, dstB)
+        bvh = REFIT.body_bvh(ctx, body)
         idx = np.linspace(0, len(c) - 1, min(len(c), 800)).astype(int)
         ins = REFIT.inside_count(c[idx], bvh) / len(idx)
         # the worst edges count too: Unity's test fails a garment at 3x
-        sc = (np.percentile(st, 99) - 1) + 0.02 * min(st.max(), 30) + 20 * float((st > 2.5).mean()) + 3 * ins
-        parts.append("%s %.2f" % (pn, sc))
-        s += sc
-    reset(dst_arm)
-    return s, parts
+        out.append((np.percentile(st, 99) - 1) + 0.02 * min(st.max(), 30) + 20 * float((st > 2.5).mean()) + 3 * ins)
+    reset(arm)
+    return out
+
+
+POSES = ("caminar", "brazos_arriba", "sentado")
+
+
+def weight_score(ob, ref):
+    """What the weights add to the stretch the original garment already has
+    in each pose (its author accepts shorts that pull when sitting), plus a
+    little of the plain score to break ties."""
+    sc = pose_scores(ob, dst_arm, hmB, mB, dstB)
+    s = sum(max(0.0, a - r) + 0.25 * a for a, r in zip(sc, ref))
+    return s, ["%s %.2f/%.2f" % (p, a, r) for p, a, r in zip(POSES, sc, ref)]
 
 
 for ob in made:
     gname = ob["cd_refit_from"]
+    ref = pose_scores(bpy.data.objects[gname], src_arm, hmA, mA, srcA)
     res = {}
     for v, table in tables[gname].items():
         set_weights(ob, table)
-        res[v] = weight_score(ob)
+        res[v] = weight_score(ob, ref)
     best = min(res, key=lambda v: res[v][0])
     set_weights(ob, tables[gname][best])
     report["garments"][gname]["weights"] = best
-    log("weights %s: %s -> %s" % (gname, "  ".join("%s %.2f (%s)" % (v, r[0], ", ".join(r[1])) for v, r in res.items()), best))
-
+    log("weights %s: %s -> %s" % (gname, "  ".join("%s %.2f" % (v, r[0]) for v, r in res.items()), best))
+    log("   %s (refit/original)" % ", ".join(res[best][1]))
 # ---------------------------------------------------------------- shrink body
 t = time.perf_counter()
 cover = SHRINK.Cover(ctx, dst_body, made)
