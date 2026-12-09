@@ -70,6 +70,10 @@ def _baked_copy(context, g, coll, subdiv=None, thickness=True):
         ob.vertex_groups.new(name=vg.name)
     ob.matrix_world = g.matrix_world.copy()
     coll.objects.link(ob)
+    # a refitted ready-made garment (refit.py) keeps its own materials and
+    # textures: they are its author's, not a fabric of ours
+    if "cd_refit_from" in g:
+        return ob
     # one material per garment, named after it: the pattern pieces all share
     # CD_Fabric, and two outfits arriving in Unity with the same material name
     # are easy to mix up when texturing
