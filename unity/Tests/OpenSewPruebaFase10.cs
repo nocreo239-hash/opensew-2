@@ -71,6 +71,22 @@ namespace OpenSew.EditorTools
         {
             EditorApplication.playModeStateChanged += OnPlay;
             int s = Step;
+            if (SessionState.GetInt(K + "Pending", 0) == 1)   // reloaded while settling
+            {
+                settleT = 0;
+                EditorApplication.update -= Settle;
+                EditorApplication.update += Settle;
+            }
+            if (s == 2 && EditorApplication.isPlaying)        // reloaded inside Play: start the garment's move over
+            {
+                EditorApplication.delayCall += () =>
+                {
+                    Log("  (recarga de scripts dentro de Play: se retoma la prenda)");
+                    frames = 0; phase = 0;
+                    EditorApplication.update -= Tick;
+                    EditorApplication.update += Tick;
+                };
+            }
             if (s == 3)                       // back from Play after a domain reload
                 EditorApplication.delayCall += () => EditorApplication.delayCall += Next;
             if (s == 5 || s == 6)             // recompiled after a package import
@@ -106,7 +122,24 @@ namespace OpenSew.EditorTools
         public static void Ejecutar()
         {
             SessionState.SetInt(K + "Quit", Environment.GetCommandLineArgs().Contains("-opensewQuit") ? 1 : 0);
-            EditorApplication.delayCall += () => EditorApplication.delayCall += Start;
+            // first let Unity import what was copied in and recompile: a forced
+            // reload inside Play loses the test's state (seen on the first garment)
+            SessionState.SetInt(K + "Pending", 1);
+            AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+            settleT = 0;
+            EditorApplication.update -= Settle;
+            EditorApplication.update += Settle;
+        }
+
+        static double settleT;
+        static void Settle()
+        {
+            double now = EditorApplication.timeSinceStartup;
+            if (EditorApplication.isCompiling || EditorApplication.isUpdating || settleT == 0) { settleT = now; return; }
+            if (now - settleT < 15.0) return;
+            EditorApplication.update -= Settle;
+            SessionState.SetInt(K + "Pending", 0);
+            Start();
         }
 
         [MenuItem("Tools/OpenSew/Prueba Fase 10")]

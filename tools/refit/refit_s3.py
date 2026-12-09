@@ -147,14 +147,20 @@ for gname in P["garments"]:
     robust = weight_table(ob)
     rep["bind"] = msg
     pairs = [("robust", ob)]
-    if "remap" in variants:
-        ob2 = ob.copy(); ob2.data = ob.data.copy(); ob2.name = "%s_remap" % gname
+    table, unm = remap_weights(orig, robust)
+    rep["remap_unmapped_verts"] = unm
+    # auto: the author's weights when nearly all of them land on humanoid
+    # bones (a pair of trousers), the robust transfer when many sit on bones
+    # the new rig lacks (breast, coat or skirt bones)
+    pick = "remap" if unm < P.get("auto_share", 0.05) * len(orig) else "robust"
+    rep["auto_pick"] = pick
+    log("  remap: %d verts mostly on non-humanoid bones (robust weights there); auto -> %s" % (unm, pick))
+    for v in [v for v in variants if v in ("remap", "auto")]:
+        ob2 = ob.copy(); ob2.data = ob.data.copy(); ob2.name = "%s_%s" % (gname, v)
         coll.objects.link(ob2)
-        table, unm = remap_weights(orig, robust)
-        set_weights(ob2, table)
-        rep["remap_unmapped_verts"] = unm
-        log("  remap: %d verts mostly on non-humanoid bones (robust weights there)" % unm)
-        pairs.append(("remap", ob2))
+        if v == "remap" or pick == "remap":
+            set_weights(ob2, table)
+        pairs.append((v, ob2))
     for v, o in pairs:
         if v not in made:
             bpy.data.objects.remove(o); continue
