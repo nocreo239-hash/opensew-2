@@ -73,6 +73,9 @@ def _baked_copy(context, g, coll, subdiv=None, thickness=True):
     # a refitted ready-made garment (refit.py) keeps its own materials and
     # textures: they are its author's, not a fabric of ours
     if "cd_refit_from" in g:
+        for i, m in enumerate(me.materials):
+            if m is not None:
+                me.materials[i] = refit_material(m)
         return ob
     # one material per garment, named after it: the pattern pieces all share
     # CD_Fabric, and two outfits arriving in Unity with the same material name
@@ -100,6 +103,116 @@ def _garment_material(g, name):
         mat = bpy.data.materials.new(name)
         mat.diffuse_color = tuple(g.color)
     return mat
+
+
+# ---------------------------------------------------------------- refit textures
+#
+# A ready-made garment's material often reaches the FBX without its picture:
+# the image path is the author's own disk (Hanka: E:\yunih\...\ClothSP_
+# ClothB_BaseColor.png), or the texture feeds an Emission node the FBX
+# exporter does not read (Manuka). The export copy gets a Principled BSDF fed
+# by the texture, found next to the avatar when its path is dead.
+
+TEX_GOOD = ("col", "color", "colour", "basecolor", "albedo", "diffuse", "main", "base")
+TEX_BAD = ("msk", "mask", "nrm", "normal", "emi", "emission", "rough", "metal", "ao", "height",
+           "matcap", "outline", "shadow", "2p", "3p", "4p", "spec")
+TEX_EXT = (".png", ".jpg", ".jpeg", ".tga", ".psd", ".bmp", ".tif", ".tiff")
+
+
+def _tokens(s):
+    import re
+    s = re.sub(r"([a-z])([A-Z])", r"\1 \2", s)
+    return {t for t in re.split(r"[^a-z0-9]+", s.lower()) if t and t not in ("tx", "mt", "mat", "png", "tex", "sp")}
+
+
+_TEX_FILES = {}
+
+
+def _texture_files(roots):
+    import os
+    key = tuple(roots)
+    if key not in _TEX_FILES:
+        out = []
+        for r in roots:
+            for d, _, fs in os.walk(r):
+                out += [os.path.join(d, f) for f in fs if f.lower().endswith(TEX_EXT)]
+                if len(out) > 20000:
+                    break
+        _TEX_FILES[key] = sorted(set(out))
+    return _TEX_FILES[key]
+
+
+def find_texture(image_name, material_name, roots):
+    """The best match for a lost texture among the files under roots, or None.
+    Matched by the words of the image's and the material's names (Hanka's
+    'ClothSP_ClothB_BaseColor.png' of 'ClothB_Mt' -> 'Tx_ClothB_Col.png')."""
+    import os
+    want = _tokens(os.path.splitext(os.path.basename(image_name))[0]) | _tokens(material_name)
+    best, score = None, 0.0
+    for p in _texture_files(roots):
+        base = os.path.splitext(os.path.basename(p))[0]
+        if base.lower() == os.path.splitext(os.path.basename(image_name))[0].lower():
+            return p
+        tk = _tokens(base)
+        hit = want & tk - set(TEX_GOOD)
+        if not hit:
+            continue
+        s = len(hit) * 2.0 - 0.3 * len(tk - want)
+        s += 1.0 if tk & set(TEX_GOOD) else 0.0
+        s -= 3.0 * len(tk & set(TEX_BAD)) + 1.0 * ("1p" not in tk and any(c in p.lower() for c in ("2p", "3p")))
+        if s > score:
+            best, score = p, s
+    return best if score >= 2.0 else None
+
+
+def _image_of(mat):
+    """The material's colour texture node: the one feeding Base Color, else
+    one feeding any colour input or emission, else any image node."""
+    if not mat.use_nodes or mat.node_tree is None:
+        return None
+    nt = mat.node_tree
+    imgs = [n for n in nt.nodes if n.type == 'TEX_IMAGE' and n.image is not None]
+    if not imgs:
+        return None
+    for l in nt.links:
+        if l.from_node in imgs and l.to_socket.name in ("Base Color", "Color") and l.from_socket.name == "Color":
+            return l.from_node
+    return imgs[0]
+
+
+def refit_material(mat, roots=None):
+    """A copy of mat for the FBX, its colour texture on a Principled BSDF and
+    its image file found if its path is dead. Returns mat itself when it has
+    no texture."""
+    import os
+    node = _image_of(mat)
+    img = node.image if node is not None else None
+    path = bpy.path.abspath(img.filepath) if img is not None and img.filepath else ""
+    if img is None or (not img.packed_file and not (path and os.path.isfile(path))):
+        # a dead path, or no image node at all (Hanka's boots): look by name
+        if roots is None:
+            here = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else ""
+            roots = [os.path.dirname(os.path.dirname(here)) or here] if here else []
+        found = find_texture((img.filepath or img.name) if img is not None else "", mat.name, roots)
+        if found is None:
+            print("[OpenSew] textura no encontrada para", mat.name, img.filepath)
+            return mat
+        print("[OpenSew] textura de %s: %s" % (mat.name, found))
+        img = bpy.data.images.load(found, check_existing=True)
+    new = bpy.data.materials.get(mat.name + "_OpenSewTex")
+    if new is not None:
+        return new
+    new = bpy.data.materials.new(mat.name + "_OpenSewTex")
+    new.use_nodes = True
+    nt = new.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    tex = nt.nodes.new('ShaderNodeTexImage')
+    tex.image = img
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    if mat.blend_method in ('BLEND', 'CLIP', 'HASHED'):
+        nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
+    new.blend_method = mat.blend_method
+    return new
 
 
 def clean_weights(ob, bones, max_influences=MAX_INFLUENCES):

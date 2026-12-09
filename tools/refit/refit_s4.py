@@ -1,0 +1,472 @@
+# Fase 10, sesión 4: hard cases. Several garments at once, in layers (each
+# one kept outside the ones under it), shape keys kept, automatic weights,
+# Shrink Body, poses and one FBX per garment.
+#
+#   blender -b SOURCE.blend --python refit_s4.py -- PARAMS.json
+#
+# PARAMS: {"target": ".../MANUKA.blend", "src_body": "BodyAll", "dst_body": "Manuka_body",
+#          "garments": ["Tops", "Jacket", "Coat"], "src": "Hanka", "dst": "Manuka",
+#          "out": ".../s4_a", "export": true, "tag": "a"}
+import bpy, sys, os, json, math, time, importlib.util
+import numpy as np
+from mathutils import Vector, Matrix
+
+a = sys.argv[sys.argv.index("--") + 1:]
+P = json.load(open(a[0], encoding="utf-8"))
+OUT = P["out"]
+os.makedirs(OUT, exist_ok=True)
+T0 = time.perf_counter()
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SRC, DST = P.get("src", "A"), P.get("dst", "B")
+
+
+def log(*x):
+    print("[s4 %6.1fs]" % (time.perf_counter() - T0), *x, flush=True)
+
+
+def short(name):
+    o = bpy.data.objects.get(name)
+    s = o.get("cd_refit_from", name) if o is not None else name
+    return s.split("_")[-1]
+
+
+if not any(m.endswith("clothing_design.avatar") for m in sys.modules):
+    bpy.ops.preferences.addon_enable(module="bl_ext.user_default.clothing_design")
+PKG = next(m for m in sys.modules if m.endswith("clothing_design.avatar")).rsplit(".", 1)[0]
+
+
+def repo_module(name):
+    spec = importlib.util.spec_from_file_location(PKG + "." + name, os.path.join(REPO, "clothing_design", name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[PKG + "." + name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+AV = sys.modules[PKG + ".avatar"]
+RIG = sys.modules[PKG + ".rig"]
+SIM = sys.modules[PKG + ".sim"]
+SHRINK = repo_module("shrink")
+EXPORT = repo_module("export")
+REFIT = repo_module("refit")
+ctx = bpy.context
+scn = ctx.scene
+
+# ---------------------------------------------------------------- scene
+src_objs = [o for o in scn.objects]
+src_arm = next(o for o in src_objs if o.type == 'ARMATURE')
+with bpy.data.libraries.load(P["target"], link=False) as (df, dt):
+    dt.objects = list(df.objects)
+coll = bpy.data.collections.new("DST")
+scn.collection.children.link(coll)
+dst_objs = [o for o in dt.objects if o is not None]
+for o in dst_objs:
+    coll.objects.link(o)
+dst_arm = next(o for o in dst_objs if o.type == 'ARMATURE')
+ctx.view_layer.update()
+src_body = next(o for o in src_objs if o.name == P["src_body"])
+dst_body = next(o for o in dst_objs if o.name.split(".")[0] == P["dst_body"])
+log("bodies", src_body.name, "->", dst_body.name)
+REFIT.HANDS = P.get("hands", True)
+body_shapes, liftA, liftB = REFIT.match_heels(ctx, src_body, dst_body, src_objs, dst_objs, log=log) if P.get("heels", True) else ({}, None, None)
+
+field, info = REFIT.build_field(ctx, src_body, dst_body, hide_a=src_objs, hide_b=dst_objs, log=log)
+mA, mB, bvhA, bvhB = info["mA"], info["mB"], info["bvhA"], info["bvhB"]
+srcA = REFIT.body_parts(src_body, mA)
+dstB = REFIT.body_parts(dst_body, mB)
+
+# ---------------------------------------------------------------- weights helpers
+hmA, hmB = RIG.humanoid_map(src_arm), RIG.humanoid_map(dst_arm)
+bone_by_part = {k: pb.name for k, pb in hmB.items()}
+part_of_A = {pb.name: k for k, pb in hmA.items()}
+deformB = {b.name for b in dst_arm.data.bones if b.use_deform}
+
+
+def weight_table(ob):
+    names = {g.index: g.name for g in ob.vertex_groups}
+    return [{names[e.group]: e.weight for e in v.groups if e.weight > 1e-4 and e.group in names}
+            for v in ob.data.vertices]
+
+
+def set_weights(ob, table):
+    keep = [vg.name for vg in ob.vertex_groups if vg.name.startswith("CD_") or vg.name in
+            {kb.vertex_group for kb in (ob.data.shape_keys.key_blocks if ob.data.shape_keys else [])}]
+    for vg in list(ob.vertex_groups):
+        if vg.name not in keep:
+            ob.vertex_groups.remove(vg)
+    groups = {}
+    for i, ws in enumerate(table):
+        for n, w in ws.items():
+            vg = groups.get(n) or ob.vertex_groups.get(n) or ob.vertex_groups.new(name=n)
+            groups[n] = vg
+            vg.add([i], w, 'REPLACE')
+
+
+def part_of(n):
+    """The humanoid part a bone of A belongs to: its own, else its nearest
+    humanoid ancestor's (a skirt, coat, breast or shoe bone moves with the
+    hips, chest or foot it hangs from)."""
+    b = src_arm.data.bones.get(n)
+    while n:
+        part = part_of_A.get(n)
+        if part is None:
+            p, sd = RIG.parse(n)
+            part = (p + sd) if p else None
+        if part is not None and part in bone_by_part:
+            return part
+        b = b.parent if b is not None else None
+        n = b.name if b is not None else None
+    return None
+
+
+def remap_weights(orig, robust):
+    out, unmapped = [], 0
+    for ws, wr in zip(orig, robust):
+        mapped, rest = {}, 0.0
+        for n, w in ws.items():
+            part = part_of(n)
+            tgt = bone_by_part.get(part) if part else None
+            if tgt is not None and tgt in deformB:
+                mapped[tgt] = mapped.get(tgt, 0.0) + w
+            else:
+                rest += w
+        tot = sum(mapped.values()) + rest
+        if tot < 1e-6:
+            out.append(dict(wr)); unmapped += 1
+            continue
+        res = {n: w / tot for n, w in mapped.items()}
+        share = rest / tot
+        if share > 1e-4:
+            unmapped += share > 0.5
+            st = sum(wr.values()) or 1.0
+            for n, w in wr.items():
+                res[n] = res.get(n, 0.0) + share * w / st
+        out.append(res)
+    return out, unmapped
+
+
+# ---------------------------------------------------------------- layers
+def median_gap(g, bvh):
+    co = REFIT.world_coords(ctx, g)
+    idx = np.linspace(0, len(co) - 1, min(len(co), 600)).astype(int)
+    d = [bvh.find_nearest(Vector(co[i]), 1.0)[3] or 1.0 for i in idx]
+    return float(np.median(d))
+
+
+src_g = [bpy.data.objects[n] for n in P["garments"]]
+gap0 = {g.name: median_gap(g, bvhA) for g in src_g}
+order = sorted(src_g, key=lambda g: gap0[g.name])
+log("layer order (median gap to the skin):", ", ".join("%s %.1f mm" % (g.name, gap0[g.name] * 1000) for g in order))
+
+
+def overlaps(a_co, b_co, pad=0.03):
+    lo1, hi1 = a_co.min(0) - pad, a_co.max(0) + pad
+    lo2, hi2 = b_co.min(0), b_co.max(0)
+    return bool(np.all(hi1 >= lo2) and np.all(hi2 >= lo1))
+
+
+def garment_bvh(co, ob):
+    from mathutils.bvhtree import BVHTree
+    me = ob.data
+    me.calc_loop_triangles()
+    return BVHTree.FromPolygons([tuple(v) for v in co], [tuple(t.vertices) for t in me.loop_triangles],
+                                all_triangles=True)
+
+
+# ---------------------------------------------------------------- poses
+def reset(arm):
+    for pb in arm.pose.bones:
+        pb.matrix_basis = Matrix.Identity(4)
+    ctx.view_layer.update()
+
+
+def toward(arm, pb, target, deg):
+    mw = arm.matrix_world
+    M = mw @ pb.matrix
+    cur = (M.to_3x3() @ Vector((0, 1, 0))).normalized()
+    target = Vector(target).normalized()
+    ax = cur.cross(target)
+    if ax.length < 1e-5:
+        return
+    ang = min(math.radians(deg), cur.angle(target))
+    head = M.translation
+    R = Matrix.Translation(head) @ Matrix.Rotation(ang, 4, ax.normalized()) @ Matrix.Translation(-head)
+    pb.matrix = mw.inverted() @ R @ M
+    ctx.view_layer.update()
+
+
+def pose(arm, hm, m, name):
+    reset(arm)
+    f, s = AV.basis(m["_facing"])
+    up, down = Vector((0, 0, 1)), Vector((0, 0, -1))
+    steps = []
+    if name in ("caminar", "sentado"):
+        steps += [("upper_arm.l", down, 70), ("upper_arm.r", down, 70)]
+    if name == "caminar":
+        steps += [("upper_leg.l", f, 30), ("upper_leg.r", -f, 30), ("lower_leg.l", -f, 40), ("lower_leg.r", -f, 10),
+                  ("upper_arm.l", -f, 20), ("upper_arm.r", f, 20), ("lower_arm.l", f, 15), ("lower_arm.r", f, 15)]
+    elif name == "brazos_arriba":
+        steps += [("upper_arm.l", up, 60), ("upper_arm.r", up, 60)]
+    elif name == "sentado":
+        steps += [("upper_leg.l", f, 85), ("upper_leg.r", f, 85), ("lower_leg.l", down, 85), ("lower_leg.r", down, 85)]
+    for k, tgt, deg in steps:
+        pb = hm.get(k)
+        if pb is not None:
+            toward(arm, pb, tgt, deg)
+
+
+def edges_of(ob):
+    e = np.empty(len(ob.data.edges) * 2, dtype=np.int64)
+    ob.data.edges.foreach_get("vertices", e)
+    return e.reshape(-1, 2)
+
+
+
+
+report = {"field": {k: info[k] for k in ("knots", "points", "snap_mm", "seconds")}, "garments": {}, "body_shapes": body_shapes, "order": [g.name for g in order]}
+made, done = [], []          # done: (name, rest coords, bvh) of refitted garments
+masks = {}                   # (under, over): over's vertices outside under in the original
+tables = {}                  # garment: {variant: weight table}
+for g in order:
+    gname = g.name
+    orig = weight_table(g)
+    gco = REFIT.world_coords(ctx, g)
+    # garments under this one: for each one refitted before it, the vertices
+    # that lay outside it in the original stay outside, by no more than they were
+    under_src, under = [], []
+    for n, _, b in done:
+        y = bpy.data.objects[n]
+        yco = REFIT.world_coords(ctx, y)
+        if not overlaps(gco, yco):
+            continue
+        side = REFIT.layer_sides(gco, garment_bvh(yco, y), bvhA)
+        mask = np.nan_to_num(side, nan=-1.0) > 0
+        if mask.sum() < 20:
+            continue
+        clear = np.minimum(REFIT.LAYER_CLEARANCE, np.nan_to_num(side, nan=0.0))
+        under_src.append(n)
+        under.append((b, mask, clear))
+        masks[(n, gname)] = mask
+    ob, rep = REFIT.refit_object(ctx, g, field, bvhB, coll, name="%s_%s" % (gname, DST), under=under)
+    log("%s: %d verts, %d keys; inside after field %d; clipping %d in -> %d left (%.1fs); over %s" % (
+        gname, rep["verts"], rep.get("shape_keys", 0), rep["inside_mapped"], rep["clip_in"], rep["clip_left"],
+        rep["clip_s"], under_src or "-"))
+    rest_co = REFIT.world_coords(ctx, ob)
+    for m in list(ob.modifiers):
+        ob.modifiers.remove(m)
+    ob.vertex_groups.clear()
+    t = time.perf_counter()
+    ok, msg = SIM.bind_to_armature(ctx, ob, dst_body, 'ROBUST')
+    robust = weight_table(ob)
+    table, unm = remap_weights(orig, robust)
+    tables[gname] = {"robust": robust, "author": table}
+    log("  bind: %s; %d verts with no humanoid bone above theirs; keys after bind %d (%.1fs)" % (
+        msg, unm, len(ob.data.shape_keys.key_blocks) - 1 if ob.data.shape_keys else 0, time.perf_counter() - t))
+    rep.update(bind=msg, unmapped=unm, under=under_src)
+    mw = ob.matrix_world.copy()
+    ob.parent = dst_arm
+    ob.matrix_world = mw
+    ob.cd.is_garment = True
+    ob.cd.garment = "Refit_%s" % gname
+    ob["cd_refit_from"] = gname
+    made.append(ob)
+    done.append((gname, rest_co, garment_bvh(rest_co, ob)))
+    report["garments"][gname] = rep
+
+# ---------------------------------------------------------------- weights: pick by test
+def weight_score(ob):
+    """Lower is better: edge stretch and skin poking through in three poses."""
+    reset(dst_arm)
+    e = edges_of(ob)
+    co = REFIT.world_coords(ctx, ob)
+    L0 = np.linalg.norm(co[e[:, 0]] - co[e[:, 1]], axis=1)
+    s, parts = 0.0, []
+    for pn in ("caminar", "brazos_arriba", "sentado"):
+        pose(dst_arm, hmB, mB, pn)
+        c = REFIT.world_coords(ctx, ob)
+        st = np.linalg.norm(c[e[:, 0]] - c[e[:, 1]], axis=1) / np.maximum(L0, 1e-6)
+        bvh = REFIT.body_bvh(ctx, dstB)
+        idx = np.linspace(0, len(c) - 1, min(len(c), 800)).astype(int)
+        ins = REFIT.inside_count(c[idx], bvh) / len(idx)
+        sc = (np.percentile(st, 99) - 1) + 0.02 * min(st.max(), 30) + 3 * ins
+        parts.append("%s %.2f" % (pn, sc))
+        s += sc
+    reset(dst_arm)
+    return s, parts
+
+
+for ob in made:
+    gname = ob["cd_refit_from"]
+    res = {}
+    for v, table in tables[gname].items():
+        set_weights(ob, table)
+        res[v] = weight_score(ob)
+    best = min(res, key=lambda v: res[v][0])
+    set_weights(ob, tables[gname][best])
+    report["garments"][gname]["weights"] = best
+    log("weights %s: %s -> %s" % (gname, "  ".join("%s %.2f (%s)" % (v, r[0], ", ".join(r[1])) for v, r in res.items()), best))
+
+# ---------------------------------------------------------------- shrink body
+t = time.perf_counter()
+cover = SHRINK.Cover(ctx, dst_body, made)
+key, moved = SHRINK.shrink_key(dst_body, cover, "OpenSew_Shrink_Refit")
+log("shrink body: %d vertices pulled in, %d hidden for good (%.1fs)" % (moved, sum(cover.hidden()), time.perf_counter() - t))
+
+# ---------------------------------------------------------------- export
+if P.get("export", True):
+    scn.cd.avatar = dst_body
+    report["export"] = []
+    for o in made:
+        for x in made:
+            x.cd.is_garment = x is o
+        path = os.path.join(OUT, "%s_Refit%s.fbx" % (DST, short(o.name).capitalize()))
+        try:
+            inf = EXPORT.export_outfit(ctx, path, garments=[o], subdiv=0, thickness=False, body_mask=True)
+            log("export:", os.path.basename(path), {k: inf[k] for k in ("bones", "triangles", "trimmed")},
+                "mask hides", (inf.get("mask") or {}).get("hidden_vertices"))
+            report["export"].append(path)
+            if body_shapes:
+                mp = os.path.splitext(path)[0] + ".opensew.json"
+                meta = json.load(open(mp, encoding="utf-8")) if os.path.exists(mp) else {"body": dst_body.name}
+                meta["body_shapes"] = [{"name": k, "value": round(v * 100, 1)} for k, v in body_shapes.items()]
+                json.dump(meta, open(mp, "w", encoding="utf-8"), indent=1)
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            log("export FAILED:", e)
+    for x in made:
+        x.cd.is_garment = True
+
+
+def layer_inside(outer_co, inner_co, inner_ob, body_bvh, mask):
+    """Vertices of an outer garment that were outside the one beneath it in
+    the original and now sit under it."""
+    side = REFIT.layer_sides(outer_co[mask], garment_bvh(inner_co, inner_ob), body_bvh)
+    return int(np.sum(np.nan_to_num(side, nan=1.0) < 0))
+
+
+def stats(objs, body_objs, rest, pairs):
+    bvh = REFIT.body_bvh(ctx, body_objs)
+    out = {}
+    cos = {o.name: REFIT.world_coords(ctx, o) for o in objs}
+    for o in objs:
+        co = cos[o.name]
+        e, L0 = rest[o.name]
+        L = np.linalg.norm(co[e[:, 0]] - co[e[:, 1]], axis=1)
+        st = L / np.maximum(L0, 1e-6)
+        out[o.name] = {"inside": REFIT.inside_count(co, bvh), "n": len(co),
+                       "p99": float(np.percentile(st, 99)), "max": float(st.max())}
+    for inner, outer in pairs:
+        mk = masks[(inner.get("cd_refit_from", inner.name), outer.get("cd_refit_from", outer.name))]
+        out[outer.name]["under_" + short(inner.name)] = layer_inside(cos[outer.name], cos[inner.name], inner, bvh, mk)
+    return out
+
+
+POSES = ["reposo", "caminar", "brazos_arriba", "sentado"]
+by_src = {o["cd_refit_from"]: o for o in made}
+pairs_src = [(bpy.data.objects[i], bpy.data.objects[o]) for o, r in report["garments"].items() for i in r["under"]]
+pairs_dst = [(by_src[i], by_src[o]) for o, r in report["garments"].items() for i in r["under"]]
+sets = [("%s (original)" % SRC, src_arm, hmA, mA, order, srcA, pairs_src),
+        ("%s (refit)" % DST, dst_arm, hmB, mB, made, dstB, pairs_dst)]
+rest = {}
+for _, arm, hm, m, gs, _, _ in sets:
+    reset(arm)
+    for o in gs:
+        e = edges_of(o)
+        co = REFIT.world_coords(ctx, o)
+        rest[o.name] = (e, np.linalg.norm(co[e[:, 0]] - co[e[:, 1]], axis=1))
+report["poses"] = {}
+for label, arm, hm, m, gs, bodies, pairs in sets:
+    for pn in POSES:
+        pose(arm, hm, m, pn)
+        st = stats(gs, bodies, rest, pairs)
+        report["poses"].setdefault(label, {})[pn] = st
+        log("%-18s %-14s " % (label, pn) + "  ".join(
+            "%s: in %d (%.1f%%) p99 %.2f max %.1f%s" % (
+                short(n), s["inside"], 100.0 * s["inside"] / s["n"], s["p99"], s["max"],
+                "".join(" bajo %s %d" % (k[6:], v) for k, v in s.items() if k.startswith("under_")))
+            for n, s in st.items()))
+    reset(arm)
+json.dump(report, open(os.path.join(OUT, "report.json"), "w"), indent=1, default=str)
+
+# ---------------------------------------------------------------- render
+eng = scn.render
+eng.engine = 'BLENDER_WORKBENCH'
+scn.display.shading.light = 'STUDIO'
+scn.display.shading.color_type = 'OBJECT'
+scn.display.shading.show_cavity = True
+eng.resolution_x, eng.resolution_y = 640, 900
+SKIN = (0.93, 0.78, 0.68, 1)
+PAL = [(0.25, 0.45, 0.85, 1), (0.85, 0.35, 0.3, 1), (0.3, 0.7, 0.4, 1), (0.85, 0.7, 0.25, 1),
+       (0.6, 0.4, 0.8, 1), (0.3, 0.75, 0.8, 1), (0.5, 0.5, 0.5, 1)]
+hide_words = ("hair", "kemo", "tail", "ear", "accessor", "ring", "jacket", "coat", "belt", "boots",
+              "costume", "underwear", "ribbon", "hairpin", "atama", "tops", "pants")
+
+
+def visible_body(objs):
+    return [o for o in objs if o.type == 'MESH' and not o.name.startswith("CD_")
+            and not any(w in o.name.lower() for w in hide_words) and "cd_refit_from" not in o
+            and o not in src_g]
+
+
+def render_set(tag, m, show, garments, views):
+    for o in scn.objects:
+        o.hide_render = o not in show + garments
+    for o in show:
+        o.color = SKIN
+    for o in garments:
+        k = P["garments"].index(o.get("cd_refit_from", o.name))
+        o.color = PAL[k % len(PAL)]
+    f, s = AV.basis(m["_facing"])
+    zlo, zhi = m["zmin"], m["zmax"]
+    zc = (zlo + zhi) / 2
+    c = AV.center_at(m, zc)
+    files = []
+    for vn in views:
+        cd = bpy.data.cameras.new("C"); cd.type = 'ORTHO'; cd.ortho_scale = (zhi - zlo) * 1.35
+        cam = bpy.data.objects.new("C", cd); scn.collection.objects.link(cam)
+        dv = {"front": f, "side": s, "34": (f + s).normalized(), "back": -f}[vn]
+        loc = Vector((c.x, c.y, zc)) + dv * 5.0
+        cam.location = loc
+        cam.rotation_euler = (Vector((c.x, c.y, zc)) - loc).to_track_quat('-Z', 'Y').to_euler()
+        scn.camera = cam
+        fp = os.path.join(OUT, "%s_%s.png" % (tag, vn))
+        eng.filepath = fp
+        bpy.ops.render.render(write_still=True)
+        bpy.data.objects.remove(cam)
+        files.append(fp)
+    return files
+
+
+def load(fp):
+    im = bpy.data.images.load(fp)
+    w, h = im.size
+    px = np.array(im.pixels[:]).reshape(h, w, 4)
+    bpy.data.images.remove(im)
+    return px
+
+
+def montage(rows, name):
+    grid = np.concatenate([np.concatenate([load(f) for f in r], axis=1) for r in rows[::-1]], axis=0)
+    H, W = grid.shape[:2]
+    im = bpy.data.images.new(name, W, H, alpha=True)
+    im.pixels[:] = grid.reshape(-1)
+    im.filepath_raw = os.path.join(OUT, name + ".png"); im.file_format = 'PNG'; im.save()
+
+
+bodyA = visible_body(src_objs)
+bodyB = visible_body(dst_objs)
+rows = []
+for label, arm, hm, m, gs, _, _ in sets:
+    show = bodyA if arm == src_arm else bodyB
+    r = []
+    for pn in POSES:
+        pose(arm, hm, m, pn)
+        r += render_set("%s_%s" % (label.split()[0], pn), m, show, list(gs), ["34" if pn != "sentado" else "side"])
+    reset(arm)
+    rows.append(r)
+montage(rows, "poses")
+rA = render_set("src_reposo", mA, bodyA, list(order), ["front", "side", "34", "back"])
+rB = render_set("dst_reposo", mB, bodyB, made, ["front", "side", "34", "back"])
+montage([rA, rB], "final")
+bpy.ops.wm.save_as_mainfile(filepath=os.path.join(OUT, "refit_s4.blend"), compress=True)
+log("done", OUT)

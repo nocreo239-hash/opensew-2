@@ -21,6 +21,7 @@ REACH = 0.15          # how far outside the skin the cloth may be and still cove
 INSIDE = 0.04         # how far inside the skin cloth may sit (it pokes through) and still count
 CLEARANCE = 0.004     # the shape key leaves this much between skin and cloth
 MAX_PULL = 0.03       # and never pulls skin in further than this
+THICK_SHARE = 0.35    # nor further than this share of the body's thickness there
 EDGE_MARGIN = 0.035   # the mask keeps skin this close (along the cloth) to a hem or opening
 HIDE_GAP = 0.04       # and skin the cloth stands further off than this: under a flared
                       # skirt the hips and thighs are seen from below, through the hem
@@ -253,6 +254,19 @@ def shrink_key(body, cover, name, clearance=CLEARANCE, max_pull=MAX_PULL, smooth
         pull = nxt
     # the pull goes along the rest-pose normal, in the body's own space
     n_local = [v.normal for v in me.vertices]
+    # never past the middle of the body there: toes and fingers are thinner
+    # than max_pull, and skin pulled through came out the far side in spikes
+    # through the boots (Hanka's boots on Manuka)
+    if any(p > 0.0 for p in pull):
+        bco = [basis.data[i].co.copy() for i in range(len(me.vertices))]
+        tree = BVHTree.FromPolygons(bco, [tuple(p.vertices) for p in me.polygons])
+        for i, p in enumerate(pull):
+            if p <= 0.0:
+                continue
+            nrm = n_local[i].normalized()
+            hit, _, _, dist = tree.ray_cast(bco[i] - nrm * 1e-4, -nrm, max_pull * 3)
+            if hit is not None:
+                pull[i] = min(p, THICK_SHARE * dist)
     moved = 0
     for i, kv in enumerate(key.data):
         base = basis.data[i].co

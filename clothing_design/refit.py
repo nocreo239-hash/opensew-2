@@ -52,6 +52,8 @@ CLIP_LINK = 0.008                         # verts this close move together (laye
 FIELD_RELAX = 10                          # smoothing passes on the field's move (0: off)
 CLIP_ROUNDS = 6                           # push out, then relax the push, this many times
 CLIP_RELAX = 30                           # smoothing passes on the push each round
+LAYER_CLEARANCE = 0.002                   # an outer garment kept this far off the one under it
+HANDS = True                              # control points bone by bone on hands and fingers
 
 
 # ---------------------------------------------------------------- meshes
@@ -151,7 +153,120 @@ class Pairs:
                 np.array(self.shell), np.array(self.ring))
 
 
-def pair_bodies(mA, mB, torso_shells=TORSO_SHELLS, limb_shells=LIMB_SHELLS):
+HAND_SHELLS = (0.0, 0.004, 0.012)
+FOOT_SHELLS = (0.0, 0.008, 0.025)
+_FINGERS = ("thumb", "index", "middle", "ring", "pinky")
+
+
+def _chain(pb, n=3):
+    """A finger: its root bone and the bones that carry on from it."""
+    out = [pb]
+    while len(out) < n:
+        kids = [c for c in out[-1].children if not any(w in c.name.lower() for w in ("twist", "end", "nub", "tip"))]
+        if not kids:
+            break
+        out.append(kids[0])
+    return out
+
+
+def _bone_frame(arm, pb):
+    M = arm.matrix_world @ pb.matrix
+    R = M.to_3x3()
+    head = M.translation.copy()
+    tail = M @ Vector((0, pb.length, 0))
+    return head, tail, (R @ Vector((1, 0, 0))).normalized(), (R @ Vector((0, 0, 1))).normalized()
+
+
+def _up_frame(axis):
+    x = Vector(axis).normalized()
+    up = Vector((0, 0, 1)) if abs(x.z) < 0.9 else Vector((0, -1, 0))
+    u = (up - x * up.dot(x)).normalized()
+    return u, x.cross(u).normalized()
+
+
+def _foot_axis(arm, hm, s, bvh):
+    """(ankle, tip of the foot) on the skin, or None."""
+    from mathutils import Vector as V
+    pb = hm["foot" + s]
+    head, tail, _, _ = _bone_frame(arm, pb)
+    toe = hm.get("toe" + s)
+    end = _bone_frame(arm, toe)[1] if toe is not None else tail
+    fwd = V((end.x - head.x, end.y - head.y, 0.0))
+    if fwd.length < 1e-4:
+        return None
+    fwd.normalize()
+    hit = bvh.ray_cast(head, V((0, 0, -1)), 1.0)
+    if hit[0] is None:
+        return None
+    ground = hit[0].z
+    h = ground + 0.3 * (head.z - ground)
+    start = V((head.x, head.y, h)) + fwd * 0.5
+    tip = bvh.ray_cast(start, -fwd, 0.6)[0]
+    if tip is None:
+        return None
+    return head, tip
+
+
+def pair_hands(pr, armA, armB, bvhA, bvhB):
+    """Hands and fingers: rings round each bone of the hand and every finger,
+    bone to bone, sized from the real skin (the arm's rings stop at the wrist
+    and a forearm stretched over the hand misses the fingers)."""
+    from . import rig
+    hA, hB = rig.humanoid_map(armA), rig.humanoid_map(armB)
+    n = 0
+    for s in (".l", ".r"):
+        segs = []
+        if "hand" + s in hA and "hand" + s in hB:
+            segs.append(("hand" + s, hA["hand" + s], hB["hand" + s], (0.15, 0.4, 0.65, 0.9)))
+        for fn in _FINGERS:
+            ka = "finger_" + fn + s
+            if ka in hA and ka in hB:
+                for i, (pa, pb) in enumerate(zip(_chain(hA[ka]), _chain(hB[ka]))):
+                    segs.append(("%s%d%s" % (fn, i, s), pa, pb, (0.2, 0.5, 0.8)))
+        # feet: the shin's rings stop at the ankle, the toes poked through
+        # boots. The axis runs from the ankle to the tip of the foot found on
+        # the skin: toe bones point anywhere (Hanka's into the floor)
+        if "foot" + s in hA and "foot" + s in hB:
+            fa, fb = _foot_axis(armA, hA, s, bvhA), _foot_axis(armB, hB, s, bvhB)
+            if fa and fb:
+                segs.append(("foot" + s, fa, fb, (0.1, 0.25, 0.4, 0.55, 0.7, 0.85)))
+        for part, pa, pb, ts in segs:
+            shells = FOOT_SHELLS if part.startswith("foot") else HAND_SHELLS
+            if isinstance(pa, tuple):
+                (a0, a1), (b0, b1) = pa, pb
+            else:
+                a0, a1, _, _ = _bone_frame(armA, pa)
+                b0, b1, _, _ = _bone_frame(armB, pb)
+            # the angle round the bone from world up, not from the bone's roll,
+            # which differs between rigs
+            ax, az = _up_frame(a1 - a0)
+            bx, bz = _up_frame(b1 - b0)
+            for t in ts:
+                ca, cb = a0.lerp(a1, t), b0.lerp(b1, t)
+                # a leaf bone's tail is wherever the rigger left it (toes
+                # running past the foot): only points inside both bodies
+                if not (is_inside(ca, bvhA) and is_inside(cb, bvhB)):
+                    continue
+                la, lb = bvhA.find_nearest(ca, 0.08), bvhB.find_nearest(cb, 0.08)
+                if la[0] is None or lb[0] is None:
+                    continue
+                ra, rb = la[3], lb[3]
+                pr.next_ring()
+                pr.add(ca, cb, part, -1.0)
+                for k in range(8):
+                    th = 2 * math.pi * k / 8
+                    da = ax * math.cos(th) + az * math.sin(th)
+                    db = bx * math.cos(th) + bz * math.sin(th)
+                    pr.next_ring()
+                    for d in shells:
+                        pr.add(ca + da * (ra + d), cb + db * (rb + d), part, d)
+                n += 1
+    return n
+
+
+def pair_bodies(mA, mB, torso_shells=TORSO_SHELLS, limb_shells=LIMB_SHELLS, hands=None):
+    """Control point pairs. hands: (armature A, armature B, bvhA, bvhB) to
+    add the hands and fingers bone by bone."""
     pr = Pairs()
     fA, sA = avatar.basis(mA["_facing"])
     fB, sB = avatar.basis(mB["_facing"])
@@ -180,7 +295,7 @@ def pair_bodies(mA, mB, torso_shells=TORSO_SHELLS, limb_shells=LIMB_SHELLS):
         la, lb = mA["limbs"][name], mB["limbs"][name]
         oa, xa, ua, va = avatar.limb_frame(la)
         ob, xb, ub, vb = avatar.limb_frame(lb)
-        ext = 1.3 if name.startswith("farm") else 1.0     # past the wrist: the hand
+        ext = 1.3 if name.startswith("farm") and not hands else 1.0     # past the wrist: the hand
         t = ARM_T0 if name.startswith("arm") else 0.15
         while t <= ext + 1e-6:
             tt = min(max(t, 0.0), 1.0)
@@ -208,6 +323,8 @@ def pair_bodies(mA, mB, torso_shells=TORSO_SHELLS, limb_shells=LIMB_SHELLS):
                         pb = cB + (sB * (ix * hb["width"] / 2) + fB * (iy * hb["depth"] / 2)) * g \
                             + Vector((0, 0, iz * hb["len"] / 2 * g))
                         pr.add(pa, pb, "head", -2.0)
+    if hands:
+        pair_hands(pr, *hands)
     return pr.arrays(), common
 
 
@@ -256,8 +373,82 @@ def drop_conflicts(src, dst, part, shell, radius=CONFLICT):
     return keep & sel
 
 
-# ---------------------------------------------------------------- field
+# ---------------------------------------------------------------- feet
 
+HEEL_WORDS = ("heel", "footup", "foot_up", "tiptoe")
+
+
+def foot_lift(context, body, m):
+    """How far the heel stands above the ball of the foot, over the foot's
+    length (0: flat; a heeled shoe's foot 0.3 or more), left foot."""
+    if "calf_l" not in m["limbs"]:
+        return None
+    f, s = avatar.basis(m["_facing"])
+    ank = Vector(m["limbs"]["calf_l"]["p1"])
+    co = world_coords(context, body)
+    c = np.array(avatar.center_at(m, ank.z))
+    side = np.array(s)
+    rel = co - np.array(ank)
+    pts = co[(co[:, 2] < ank.z + 0.01) & (np.linalg.norm(rel[:, :2], axis=1) < 0.25)
+             & (((co - c) @ side) * float((np.array(ank) - c) @ side) > 0)]
+    if len(pts) < 20:
+        return None
+    fw = (pts - np.array(ank)) @ np.array(f)
+    lo, hi = fw.min(), fw.max()
+    if hi - lo < 0.03:
+        return None
+    heel = pts[fw <= 0][:, 2]
+    ball = pts[fw >= 0.4 * hi][:, 2]
+    if not len(heel) or not len(ball):
+        return None
+    return float((heel.min() - ball.min()) / (hi - lo))
+
+
+def match_heels(context, body_a, body_b, hide_a=(), hide_b=(), log=print):
+    """Set body B's heel shape key (HighHeel, Foot_heel...) to the value that
+    lifts its heel most like body A's, so shoes made for one fit the other.
+    Returns ({key: value}, lift A, lift B)."""
+    mA = measure(context, body_a, hide_b)
+    la = foot_lift(context, body_a, mA)
+    sk = body_b.data.shape_keys
+    keys = [kb for kb in (sk.key_blocks[1:] if sk else [])
+            if any(w in kb.name.lower().replace(" ", "") for w in HEEL_WORDS)]
+    if la is None or not keys:
+        return {}, la, None
+    mB = measure(context, body_b, hide_a)
+    old = {kb.name: kb.value for kb in keys}
+
+    def lift_with(kb, v):
+        for k in keys:
+            k.value = 0.0
+        if kb is not None:
+            kb.value = v
+        context.view_layer.update()
+        return foot_lift(context, body_b, mB)
+
+    base = lift_with(None, 0.0)
+    best = (abs(base - la) if base is not None else 9, None, 0.0, base)
+    for kb in keys:
+        for v in (0.25, 0.5, 0.75, 1.0):
+            l = lift_with(kb, v)
+            if l is not None and abs(l - la) < best[0] - 0.02:
+                best = (abs(l - la), kb, v, l)
+    for k in keys:
+        k.value = 0.0
+    if best[1] is None:
+        for k in keys:
+            k.value = old[k.name] if base is None else 0.0
+        context.view_layer.update()
+        log("heels: %s lifts %.2f, %s %.2f: left flat" % (body_a.name, la, body_b.name, base if base is not None else -1))
+        return {}, la, base
+    best[1].value = best[2]
+    context.view_layer.update()
+    log("heels: %s lifts %.2f, %s %.2f -> %s = %.2f lifts %.2f" % (
+        body_a.name, la, body_b.name, base, best[1].name, best[2], best[3]))
+    return {best[1].name: best[2]}, la, best[3]
+
+
+# ---------------------------------------------------------------- field
 class Field:
     """The displacement from body A to body B, as STEPS RBFs."""
 
@@ -283,9 +474,11 @@ def build_field(context, body_a, body_b, mA=None, mB=None, hide_a=(), hide_b=(),
     t = time.perf_counter()
     mA = mA or measure(context, body_a, hide_b)
     mB = mB or measure(context, body_b, hide_a)
-    (src, dst, part, shell, ring), common = pair_bodies(mA, mB, TORSO_SHELLS, LIMB_SHELLS)
     bvhA = body_bvh(context, body_parts(body_a, mA))
     bvhB = body_bvh(context, body_parts(body_b, mB))
+    arms = [next((md.object for md in b.modifiers if md.type == 'ARMATURE' and md.object), None) for b in (body_a, body_b)]
+    hands = (arms[0], arms[1], bvhA, bvhB) if HANDS and all(arms) else None
+    (src, dst, part, shell, ring), common = pair_bodies(mA, mB, TORSO_SHELLS, LIMB_SHELLS, hands)
     moved = snap_to_skin(src, dst, shell, ring, bvhA, bvhB, SNAP)
     keep = drop_conflicts(src, dst, part, shell, CONFLICT)
     src, dst, part, shell = src[keep], dst[keep], part[keep], shell[keep]
@@ -319,7 +512,8 @@ def _neighbours(me, co, link=CLIP_LINK):
     return e[:, 1], starts
 
 
-def resolve_clipping(co, me, bvh, clearance=CLEARANCE, rings=CLIP_RINGS, iters=12, reach=0.06):
+def resolve_clipping(co, me, bvh, clearance=CLEARANCE, rings=CLIP_RINGS, iters=12, reach=0.06,
+                     under=(), under_clearance=LAYER_CLEARANCE):
     """Cloth pushed out of the body: every vertex inside the skin (or nearer
     than clearance) moves out along the skin's normal, and the move spreads
     over its neighbourhood so the cloth slides out as a sheet rather than in
@@ -333,13 +527,38 @@ def resolve_clipping(co, me, bvh, clearance=CLEARANCE, rings=CLIP_RINGS, iters=1
         need = np.zeros_like(pts)
         bad = np.zeros(len(pts), bool)
         for i, p in enumerate(pts):
-            loc, nrm, _, d = bvh.find_nearest(Vector(p), reach)
-            if loc is None:
-                continue
-            s = (Vector(p) - loc).dot(nrm)
-            if s < clearance:
-                need[i] = np.array(nrm) * (clearance - s)
-                bad[i] = True
+            p = Vector(p)
+            loc, nrm, _, d = bvh.find_nearest(p, reach)
+            if loc is not None:
+                s = (p - loc).dot(nrm)
+                if s < clearance:
+                    need[i] = np.array(nrm) * (clearance - s)
+                    bad[i] = True
+            # garments underneath: their faces may point either way (double
+            # sided, flipped), so "out" is away from the skin under them
+            for u in under:
+                # u: a BVH, or (BVH, mask, clearance per vertex) to hold only
+                # the vertices that lay outside that garment in the original
+                ub, um, uc = u if isinstance(u, tuple) else (u, None, None)
+                if um is not None and not um[i]:
+                    continue
+                clr = under_clearance if uc is None else float(uc[i])
+                ul, un, _, ud = ub.find_nearest(p, clr * 4 + 0.01)
+                if ul is None:
+                    continue
+                bl, bn, _, _ = bvh.find_nearest(ul, 0.3)
+                out = (ul - bl) if bl is not None else un
+                if out.length < 1e-6:
+                    out = bn if bl is not None else un
+                out = out.normalized()
+                if un.dot(out) < 0:
+                    un = -un
+                s = (p - ul).dot(un)
+                if s < clr:
+                    push = np.array(un) * (clr - s)
+                    if np.dot(push, push) > np.dot(need[i], need[i]):
+                        need[i] = push
+                    bad[i] = True
         return need, bad
 
     disp = np.zeros_like(co)
@@ -379,18 +598,39 @@ def relax_move(base, cur, me, iters, link=CLIP_LINK):
     return base + d
 
 
-def refit_coords(co, me, field, bvhB, clipping=True):
-    """The garment's new world coordinates and a report."""
+def refit_coords(co, me, field, bvhB, clipping=True, under=()):
+    """The garment's new world coordinates and a report. under: BVHs of the
+    garments already refitted that this one lies over."""
     rep = {}
     new = relax_move(co, field(co), me, FIELD_RELAX)
     if clipping:
         first = None
         for r in range(max(1, CLIP_ROUNDS)):
-            pushed, was, left = resolve_clipping(new, me, bvhB)
+            pushed, was, left = resolve_clipping(new, me, bvhB, under=under)
             first = was if first is None else first
             new = relax_move(new, pushed, me, CLIP_RELAX) if r < CLIP_ROUNDS - 1 else pushed
         rep.update(clip_in=first, clip_left=left)
     return new, rep
+
+
+def layer_sides(co, under_bvh, body_bvh, reach=0.03):
+    """For each point: its distance outside the garment surface under_bvh
+    (negative: under it), nan where that garment is not within reach. "Out"
+    is away from the skin under the garment, whatever way its faces point."""
+    out = np.full(len(co), np.nan)
+    for i, p in enumerate(co):
+        p = Vector(p)
+        ul, un, _, _ = under_bvh.find_nearest(p, reach)
+        if ul is None:
+            continue
+        bl, bn, _, _ = body_bvh.find_nearest(ul, 0.3)
+        o = (ul - bl) if bl is not None else un
+        if o.length < 1e-6:
+            o = bn if bl is not None else un
+        if un.dot(o) < 0:
+            un = -un
+        out[i] = (p - ul).dot(un)
+    return out
 
 
 # ---------------------------------------------------------------- garment
@@ -428,10 +668,28 @@ def inside_count(pts, bvh, reach=0.08):
     return sum(1 for p in pts if is_inside(p, bvh, reach))
 
 
-def refit_object(context, g, field, bvhB, coll=None, name=None, clipping=True):
-    """A new object: garment g carried through field onto body B, as a plain
-    mesh in world space (no shape keys, no armature). Its materials, UVs and
-    vertex groups are kept. Returns (object, report)."""
+def key_coords(g):
+    """{shape key name: (#v x 3) world coordinates of that key alone}, the
+    garment at rest (its armature not posed)."""
+    out = {}
+    sk = g.data.shape_keys
+    if not sk:
+        return out
+    mw = np.array(g.matrix_world)
+    for kb in sk.key_blocks:
+        c = np.empty(len(kb.data) * 3)
+        kb.data.foreach_get("co", c)
+        out[kb.name] = c.reshape(-1, 3) @ mw[:3, :3].T + mw[:3, 3]
+    return out
+
+
+def refit_object(context, g, field, bvhB, coll=None, name=None, clipping=True, under=(), keep_keys=True):
+    """A new object: garment g carried through field onto body B, as a mesh
+    in world space (no armature). Its materials, UVs, vertex groups and shape
+    keys are kept: each key is the move the field gives the key's shape,
+    added to the refitted basis. under: BVHs of garments it lies over.
+    Returns (object, report)."""
+    keys = key_coords(g) if keep_keys else {}
     co = world_coords(context, g)
     t = time.perf_counter()
     new = field(co)
@@ -445,9 +703,34 @@ def refit_object(context, g, field, bvhB, coll=None, name=None, clipping=True):
         if ob.vertex_groups.get(vg.name) is None:
             ob.vertex_groups.new(name=vg.name)
     t = time.perf_counter()
-    new, r2 = refit_coords(co, me, field, bvhB, clipping)
+    new, r2 = refit_coords(co, me, field, bvhB, clipping, under)
     rep.update(r2, clip_s=time.perf_counter() - t)
     me.vertices.foreach_set("co", new.reshape(-1))
     me.update()
+    if len(keys) > 1:
+        ref = g.data.shape_keys.reference_key.name
+        base_w = keys[ref]
+        mapped = field(base_w)
+        # new is the garment as shown, its active keys mixed in: the basis
+        # is that less what the active keys add, carried through the field
+        shown = np.abs(co - base_w).max() > 1e-6
+        if shown:
+            new = new + mapped - field(co)
+            me.vertices.foreach_set("co", new.reshape(-1))
+            me.update()
+        ob.shape_key_add(name=ref, from_mix=False)
+        for kn, kc in keys.items():
+            if kn == ref:
+                continue
+            d = np.linalg.norm(kc - base_w, axis=1) > 1e-7
+            kco = new.copy()
+            if d.any():
+                kco[d] = new[d] + field(kc[d]) - mapped[d]
+            kb = ob.shape_key_add(name=kn, from_mix=False)
+            kb.data.foreach_set("co", kco.reshape(-1))
+            src_kb = g.data.shape_keys.key_blocks[kn]
+            kb.value, kb.slider_min, kb.slider_max = src_kb.value, src_kb.slider_min, src_kb.slider_max
+            kb.vertex_group, kb.interpolation = src_kb.vertex_group, src_kb.interpolation
+        rep["shape_keys"] = len(keys) - 1
     ob["cd_refit_from"] = g.name
     return ob, rep

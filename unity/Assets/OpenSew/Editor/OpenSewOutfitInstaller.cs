@@ -301,6 +301,7 @@ namespace OpenSew.EditorTools
 
             // 3b. hide the avatar's skin under the garment (Blender's body mask)
             if (setup != null) AddBodyCutter(avatarRoot, inst, dir, name, log);
+            if (setup != null) AddBodyShapes(avatarRoot, inst, dir, name, log);
             if (setup != null && colorMenu) AddColorMenu(inst, outDir, name, log);
 
             // 4. the prefab
@@ -441,7 +442,66 @@ namespace OpenSew.EditorTools
         }
 
         [Serializable] class MaskEntry { public int material_index; public string material; public string file; }
-        [Serializable] class OutfitMeta { public string body; public string uv; public int hidden_vertices; public int body_vertices; public MaskEntry[] masks; }
+        [Serializable] class ShapeEntry { public string name; public float value; }
+        [Serializable] class OutfitMeta { public string body; public string uv; public int hidden_vertices; public int body_vertices; public MaskEntry[] masks; public ShapeEntry[] body_shapes; }
+
+        /// <summary>Shape keys the garment needs on the avatar's body, from
+        /// &lt;fbx&gt;.opensew.json's body_shapes (a refit sets HighHeel on Hanka for
+        /// Manuka's heeled shoes): an MA Shape Changer on a child of the outfit,
+        /// so the body changes only while the garment is on.</summary>
+        public static bool AddBodyShapes(GameObject avatarRoot, GameObject outfit, string dir, string name, List<string> log)
+        {
+            var metaPath = dir + "/" + name + ".opensew.json";
+            if (!File.Exists(metaPath)) return false;
+            var meta = JsonUtility.FromJson<OutfitMeta>(File.ReadAllText(metaPath));
+            if (meta == null || meta.body_shapes == null || meta.body_shapes.Length == 0) return false;
+            var chT = FindType("nadena.dev.modular_avatar.core.ModularAvatarShapeChanger");
+            var shT = FindType("nadena.dev.modular_avatar.core.ChangedShape");
+            var refT = FindType("nadena.dev.modular_avatar.core.AvatarObjectReference");
+            var typT = FindType("nadena.dev.modular_avatar.core.ShapeChangeType");
+            if (chT == null || shT == null || refT == null || typT == null)
+            { log.Add("Este Modular Avatar no tiene Shape Changer: pon a mano en el cuerpo " + string.Join(", ", meta.body_shapes.Select(s => s.name + " = " + s.value))); return false; }
+            var renderers = avatarRoot.GetComponentsInChildren<SkinnedMeshRenderer>(true)
+                .Where(r => r.sharedMesh != null && !r.transform.IsChildOf(outfit.transform)).ToList();
+            var body = renderers.FirstOrDefault(r => r.name == meta.body)
+                       ?? renderers.OrderByDescending(r => r.sharedMesh.vertexCount).FirstOrDefault();
+            if (body == null) return false;
+            var old = outfit.transform.Find("OpenSew_FormaCuerpo");
+            if (old != null) UnityEngine.Object.DestroyImmediate(old.gameObject);
+            GameObject go = null;
+            try
+            {
+                go = new GameObject("OpenSew_FormaCuerpo");
+                go.transform.SetParent(outfit.transform, false);
+                Undo.RegisterCreatedObjectUndo(go, "OpenSew: forma del cuerpo");
+                var ch = go.AddComponent(chT);
+                var list = (System.Collections.IList)chT.GetProperty("Shapes").GetValue(ch);
+                var done = new List<string>();
+                foreach (var s in meta.body_shapes)
+                {
+                    if (body.sharedMesh.GetBlendShapeIndex(s.name) < 0) { log.Add("El cuerpo no tiene la shape key " + s.name + "."); continue; }
+                    var r = System.Activator.CreateInstance(refT);
+                    refT.GetMethod("Set", new[] { typeof(GameObject) }).Invoke(r, new object[] { body.gameObject });
+                    object sh = System.Activator.CreateInstance(shT);
+                    SetMember(sh, "Object", r);
+                    SetMember(sh, "ShapeName", s.name);
+                    SetMember(sh, "ChangeType", Enum.Parse(typT, "Set"));
+                    SetMember(sh, "Value", s.value);
+                    list.Add(sh);
+                    done.Add(s.name + " = " + s.value);
+                }
+                if (done.Count == 0) { UnityEngine.Object.DestroyImmediate(go); return false; }
+                log.Add("Modular Avatar Shape Changer en '" + body.name + "': " + string.Join(", ", done) + ".");
+                return true;
+            }
+            catch (Exception e)
+            {
+                if (go != null) UnityEngine.Object.DestroyImmediate(go);
+                log.Add("No pude poner el Shape Changer (" + e.GetType().Name + ": " + (e.InnerException ?? e).Message
+                        + "): pon a mano en el cuerpo " + string.Join(", ", meta.body_shapes.Select(s => s.name + " = " + s.value)));
+                return false;
+            }
+        }
 
         static Type FindType(string fullName) =>
             AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(fullName)).FirstOrDefault(t => t != null);
