@@ -40,14 +40,18 @@ LIMB_SHELLS = (0.0, 0.025, 0.06)
 NSEC = 16                                 # sectors round a torso section
 LIMB_ANG = 12                             # angles round a limb
 TORSO_SUB = 5                             # sections between two landmarks
+ARM_T0 = 0.0                              # upper-arm rings start this far along the bone (0: the shoulder joint)
 SNAP = 0.04                               # ring points snap to skin this close
 CONFLICT = 0.03                           # an outer shell this near another part's points is dropped
 KERNEL = "thin_plate_spline"
 SMOOTHING = 1e-5
 STEPS = 4
 CLEARANCE = 0.003                         # cloth kept this far off the skin
-CLIP_RINGS = 3                            # how far (edges) a push spreads
+CLIP_RINGS = 8                            # how far (edges) a push spreads
 CLIP_LINK = 0.008                         # verts this close move together (layers, double-sided)
+FIELD_RELAX = 10                          # smoothing passes on the field's move (0: off)
+CLIP_ROUNDS = 6                           # push out, then relax the push, this many times
+CLIP_RELAX = 30                           # smoothing passes on the push each round
 
 
 # ---------------------------------------------------------------- meshes
@@ -177,9 +181,9 @@ def pair_bodies(mA, mB, torso_shells=TORSO_SHELLS, limb_shells=LIMB_SHELLS):
         oa, xa, ua, va = avatar.limb_frame(la)
         ob, xb, ub, vb = avatar.limb_frame(lb)
         ext = 1.3 if name.startswith("farm") else 1.0     # past the wrist: the hand
-        t = 0.15
+        t = ARM_T0 if name.startswith("arm") else 0.15
         while t <= ext + 1e-6:
-            tt = min(t, 1.0)
+            tt = min(max(t, 0.0), 1.0)
             ra, rb = avatar.limb_radius_at(la, tt), avatar.limb_radius_at(lb, tt)
             ca, cb = oa + xa * (la["len"] * t), ob + xb * (lb["len"] * t)
             pr.next_ring()
@@ -279,13 +283,13 @@ def build_field(context, body_a, body_b, mA=None, mB=None, hide_a=(), hide_b=(),
     t = time.perf_counter()
     mA = mA or measure(context, body_a, hide_b)
     mB = mB or measure(context, body_b, hide_a)
-    (src, dst, part, shell, ring), common = pair_bodies(mA, mB)
+    (src, dst, part, shell, ring), common = pair_bodies(mA, mB, TORSO_SHELLS, LIMB_SHELLS)
     bvhA = body_bvh(context, body_parts(body_a, mA))
     bvhB = body_bvh(context, body_parts(body_b, mB))
-    moved = snap_to_skin(src, dst, shell, ring, bvhA, bvhB)
-    keep = drop_conflicts(src, dst, part, shell)
+    moved = snap_to_skin(src, dst, shell, ring, bvhA, bvhB, SNAP)
+    keep = drop_conflicts(src, dst, part, shell, CONFLICT)
     src, dst, part, shell = src[keep], dst[keep], part[keep], shell[keep]
-    field = Field(src, dst)
+    field = Field(src, dst, KERNEL, SMOOTHING, STEPS)
     info = {"knots": common, "points": int(len(src)), "snap_mm": float(np.median(moved) * 1000) if len(moved) else 0.0,
             "mA": mA, "mB": mB, "bvhA": bvhA, "bvhB": bvhB, "seconds": time.perf_counter() - t}
     log("refit field: %d control points, torso knots %s, %.1fs" % (len(src), common, info["seconds"]))
@@ -357,6 +361,38 @@ def resolve_clipping(co, me, bvh, clearance=CLEARANCE, rings=CLIP_RINGS, iters=1
     return co + disp, first, int(bad.sum())
 
 
+def relax_move(base, cur, me, iters, link=CLIP_LINK):
+    """Smooth the move from base to cur over the mesh (not the shape: the
+    garment's own folds stay), taking out zigzags a field or a push leaves
+    where two neighbours were sent different ways."""
+    if iters <= 0:
+        return np.array(cur, dtype=float)
+    base = np.asarray(base, dtype=float)
+    d = np.asarray(cur, dtype=float) - base
+    nbr, starts = _neighbours(me, base, link)
+    deg = np.maximum(np.diff(starts), 1).astype(float)
+    src_i = np.repeat(np.arange(len(base)), np.diff(starts))
+    for _ in range(iters):
+        acc = np.zeros_like(d)
+        np.add.at(acc, src_i, d[nbr])
+        d = 0.5 * d + 0.5 * acc / deg[:, None]
+    return base + d
+
+
+def refit_coords(co, me, field, bvhB, clipping=True):
+    """The garment's new world coordinates and a report."""
+    rep = {}
+    new = relax_move(co, field(co), me, FIELD_RELAX)
+    if clipping:
+        first = None
+        for r in range(max(1, CLIP_ROUNDS)):
+            pushed, was, left = resolve_clipping(new, me, bvhB)
+            first = was if first is None else first
+            new = relax_move(new, pushed, me, CLIP_RELAX) if r < CLIP_ROUNDS - 1 else pushed
+        rep.update(clip_in=first, clip_left=left)
+    return new, rep
+
+
 # ---------------------------------------------------------------- garment
 
 _RAYS = [Vector(d).normalized() for d in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0),
@@ -408,10 +444,9 @@ def refit_object(context, g, field, bvhB, coll=None, name=None, clipping=True):
     for vg in g.vertex_groups:               # the data copy keeps the weights by index
         if ob.vertex_groups.get(vg.name) is None:
             ob.vertex_groups.new(name=vg.name)
-    if clipping:
-        t = time.perf_counter()
-        new, was, left = resolve_clipping(new, me, bvhB)
-        rep.update(clip_in=was, clip_left=left, clip_s=time.perf_counter() - t)
+    t = time.perf_counter()
+    new, r2 = refit_coords(co, me, field, bvhB, clipping)
+    rep.update(r2, clip_s=time.perf_counter() - t)
     me.vertices.foreach_set("co", new.reshape(-1))
     me.update()
     ob["cd_refit_from"] = g.name
