@@ -512,10 +512,16 @@ namespace OpenSew.EditorTools
             var a = desc.GetComponent<Animator>();
             if (a) a.enabled = false;
             int verts = SessionState.GetInt(K + "Verts", -1);
+            if (SessionState.GetBool(K + "ListedR", false) == false)
+            {
+                SessionState.SetBool(K + "ListedR", true);
+                foreach (var r in desc.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                    Log("  renderer " + r.name + " v" + (r.sharedMesh ? r.sharedMesh.vertexCount : 0) + " [" + string.Join(",", r.sharedMaterials.Where(m => m).Select(m => m.name)) + "]" + (Hidden(r.name) ? " (se oculta)" : ""));
+            }
             foreach (var r in desc.GetComponentsInChildren<SkinnedMeshRenderer>(true))
             {
                 if (r.sharedMesh && r.sharedMesh.vertexCount == verts) continue;
-                if (Hidden(r.name)) { r.enabled = false; continue; }
+                if (Hidden(r.name)) { r.enabled = false; r.gameObject.SetActive(false); continue; }   // VRCFury turned The Beast's Outfit back on
                 if (r.sharedMesh)
                     for (int k = 0; k < r.sharedMesh.blendShapeCount; k++)
                         if (r.sharedMesh.GetBlendShapeName(k).StartsWith("Shrink", StringComparison.OrdinalIgnoreCase))
@@ -533,6 +539,12 @@ namespace OpenSew.EditorTools
             if (desc == null) return;
             root = desc.transform; anim = root.GetComponent<Animator>();
             int verts = SessionState.GetInt(K + "Verts", -1);
+            if (SessionState.GetBool(K + "ListedR", false) == false)
+            {
+                SessionState.SetBool(K + "ListedR", true);
+                foreach (var r in desc.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                    Log("  renderer " + r.name + " v" + (r.sharedMesh ? r.sharedMesh.vertexCount : 0) + " [" + string.Join(",", r.sharedMaterials.Where(m => m).Select(m => m.name)) + "]" + (Hidden(r.name) ? " (se oculta)" : ""));
+            }
             cloth = root.GetComponentsInChildren<SkinnedMeshRenderer>(true).FirstOrDefault(r => r.sharedMesh && r.sharedMesh.vertexCount == verts);
             Check(cloth != null, "prenda presente en Play");
             if (cloth == null) return;

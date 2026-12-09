@@ -463,7 +463,9 @@ namespace OpenSew.EditorTools
             { log.Add("Este Modular Avatar no tiene Shape Changer: pon a mano en el cuerpo " + string.Join(", ", meta.body_shapes.Select(s => s.name + " = " + s.value))); return false; }
             var renderers = avatarRoot.GetComponentsInChildren<SkinnedMeshRenderer>(true)
                 .Where(r => r.sharedMesh != null && !r.transform.IsChildOf(outfit.transform)).ToList();
-            var body = renderers.FirstOrDefault(r => r.name == meta.body)
+            // (a body loaded beside another "Body" in Blender came out "Body.001")
+            string bare = System.Text.RegularExpressions.Regex.Replace(meta.body ?? "", @"\.\d{3}$", "");
+            var body = renderers.FirstOrDefault(r => r.name == meta.body) ?? renderers.FirstOrDefault(r => r.name == bare)
                        ?? renderers.OrderByDescending(r => r.sharedMesh.vertexCount).FirstOrDefault();
             if (body == null) return false;
             var old = outfit.transform.Find("OpenSew_FormaCuerpo");
@@ -528,7 +530,9 @@ namespace OpenSew.EditorTools
             // else the one with the most vertices outside the outfit
             var renderers = avatarRoot.GetComponentsInChildren<SkinnedMeshRenderer>(true)
                 .Where(r => r.sharedMesh != null && !r.transform.IsChildOf(outfit.transform)).ToList();
-            var body = renderers.FirstOrDefault(r => r.name == meta.body)
+            // (a body loaded beside another "Body" in Blender came out "Body.001")
+            string bare = System.Text.RegularExpressions.Regex.Replace(meta.body ?? "", @"\.\d{3}$", "");
+            var body = renderers.FirstOrDefault(r => r.name == meta.body) ?? renderers.FirstOrDefault(r => r.name == bare)
                        ?? renderers.OrderByDescending(r => r.sharedMesh.vertexCount).FirstOrDefault();
             if (body == null) { log.Add("No encontré el cuerpo del avatar: el cuerpo queda entero."); return false; }
             if (body.name != meta.body) log.Add("Aviso: el cuerpo se llamaba '" + meta.body + "' en Blender; uso '" + body.name + "'.");

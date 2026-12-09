@@ -71,7 +71,7 @@ REFIT.HANDS = P.get("hands", True)
 body_shapes, liftA, liftB = REFIT.match_heels(ctx, src_body, dst_body, src_objs, dst_objs, log=log) if P.get("heels", True) else ({}, None, None)
 # a heel key put both feet in the same pose: rings along feet of different
 # shapes (Hanka's long foot on tiptoe) then bent the shoe flat and tore the stocking
-REFIT.FEET = P.get("feet", "axis" if body_shapes else True)
+REFIT.FEET = P.get("feet", "axis" if body_shapes else "auto")
 
 field, info = REFIT.build_field(ctx, src_body, dst_body, hide_a=src_objs, hide_b=dst_objs, log=log)
 mA, mB, bvhA, bvhB = info["mA"], info["mB"], info["bvhA"], info["bvhB"]
@@ -377,11 +377,15 @@ if P.get("export", True):
             # garment that reaches below the ankles sets it
             ankle = min((dst_arm.matrix_world @ hmB[k].head).z for k in ("foot.l", "foot.r") if k in hmB) if any(k in hmB for k in ("foot.l", "foot.r")) else None
             low = min((o.matrix_world @ v.co).z for v in o.data.vertices)
+            mp = os.path.splitext(path)[0] + ".opensew.json"
+            meta = json.load(open(mp, encoding="utf-8")) if os.path.exists(mp) else {}
+            # the body's name in its own file: loading The Beast beside a scene
+            # that has a "Body" too made it "Body.001", and Unity then
+            # measured against another mesh
+            meta["body"] = P["dst_body"]
             if body_shapes and (ankle is None or low < ankle):
-                mp = os.path.splitext(path)[0] + ".opensew.json"
-                meta = json.load(open(mp, encoding="utf-8")) if os.path.exists(mp) else {"body": dst_body.name}
                 meta["body_shapes"] = [{"name": k, "value": round(v * 100, 1)} for k, v in body_shapes.items()]
-                json.dump(meta, open(mp, "w", encoding="utf-8"), indent=1)
+            json.dump(meta, open(mp, "w", encoding="utf-8"), indent=1)
         except Exception as e:
             import traceback; traceback.print_exc()
             log("export FAILED:", e)
@@ -407,6 +411,16 @@ def stats(objs, body_objs, rest, pairs):
         st = (L / np.maximum(L0, 1e-6))[L0 >= 1e-3]
         out[o.name] = {"inside": REFIT.inside_count(co, bvh), "n": len(co),
                        "p99": float(np.percentile(st, 99)), "max": float(st.max())}
+        if out[o.name]["p99"] > 2.0:
+            # where: the bones the worst 1 % of the edges hang from most
+            ee = e[L0 >= 1e-3][st >= out[o.name]["p99"]]
+            names = {g.index: g.name for g in o.vertex_groups}
+            cnt = {}
+            for vi in set(ee.ravel().tolist()):
+                gs_ = [(g.weight, names.get(g.group, "?")) for g in o.data.vertices[vi].groups]
+                if gs_:
+                    cnt[max(gs_)[1]] = cnt.get(max(gs_)[1], 0) + 1
+            out[o.name]["worst_at"] = sorted(cnt.items(), key=lambda kv: -kv[1])[:3]
     for inner, outer in pairs:
         mk = masks[(inner.get("cd_refit_from", inner.name), outer.get("cd_refit_from", outer.name))]
         out[outer.name]["under_" + short(inner.name)] = layer_inside(cos[outer.name], cos[inner.name], inner, bvh, mk)
@@ -426,16 +440,41 @@ for _, arm, hm, m, gs, _, _ in sets:
         e = edges_of(o)
         co = REFIT.world_coords(ctx, o)
         rest[o.name] = (e, np.linalg.norm(co[e[:, 0]] - co[e[:, 1]], axis=1))
+# the skin under each garment stretches too (The Beast's thighs when sitting):
+# its own p99 is the yardstick for what the garment can do there
+from mathutils.kdtree import KDTree
+skin = {}
+for (label, arm, hm, m, gs, _, _), body in zip(sets, (src_body, dst_body)):
+    reset(arm)
+    be = edges_of(body)
+    bco = REFIT.world_coords(ctx, body)
+    for o in gs:
+        gco = REFIT.world_coords(ctx, o)
+        kd = KDTree(len(gco))
+        for i, c in enumerate(gco):
+            kd.insert(c, i)
+        kd.balance()
+        near = np.array([kd.find(c)[2] < 0.02 for c in bco])
+        sel = be[near[be[:, 0]] & near[be[:, 1]]]
+        if len(sel):
+            skin[o.name] = (body, sel, np.linalg.norm(bco[sel[:, 0]] - bco[sel[:, 1]], axis=1))
 report["poses"] = {}
 for label, arm, hm, m, gs, bodies, pairs in sets:
     for pn in POSES:
         pose(arm, hm, m, pn)
         st = stats(gs, bodies, rest, pairs)
+        for n, s in st.items():
+            if n in skin:
+                body, sel, l0 = skin[n]
+                bc = REFIT.world_coords(ctx, body)
+                bs = (np.linalg.norm(bc[sel[:, 0]] - bc[sel[:, 1]], axis=1) / np.maximum(l0, 1e-6))[l0 >= 1e-3]
+                s["skin_p99"] = float(np.percentile(bs, 99)) if len(bs) else 1.0
         report["poses"].setdefault(label, {})[pn] = st
         log("%-18s %-14s " % (label, pn) + "  ".join(
-            "%s: in %d (%.1f%%) p99 %.2f max %.1f%s" % (
-                short(n), s["inside"], 100.0 * s["inside"] / s["n"], s["p99"], s["max"],
-                "".join(" bajo %s %d" % (k[6:], v) for k, v in s.items() if k.startswith("under_")))
+            "%s: in %d (%.1f%%) p99 %.2f (piel %.2f) max %.1f%s" % (
+                short(n), s["inside"], 100.0 * s["inside"] / s["n"], s["p99"], s.get("skin_p99", 1.0), s["max"],
+                "".join(" bajo %s %d" % (k[6:], v) for k, v in s.items() if k.startswith("under_"))
+                + (" en %s" % s["worst_at"] if "worst_at" in s else ""))
             for n, s in st.items()))
     reset(arm)
 json.dump(report, open(os.path.join(OUT, "report.json"), "w"), indent=1, default=str)
@@ -451,7 +490,8 @@ SKIN = (0.93, 0.78, 0.68, 1)
 PAL = [(0.25, 0.45, 0.85, 1), (0.85, 0.35, 0.3, 1), (0.3, 0.7, 0.4, 1), (0.85, 0.7, 0.25, 1),
        (0.6, 0.4, 0.8, 1), (0.3, 0.75, 0.8, 1), (0.5, 0.5, 0.5, 1)]
 hide_words = ("hair", "kemo", "tail", "ear", "accessor", "ring", "jacket", "coat", "belt", "boots",
-              "costume", "underwear", "ribbon", "hairpin", "atama", "tops", "pants")
+              "costume", "underwear", "ribbon", "hairpin", "atama", "tops", "pants",
+              "outfit", "_cd_overlays")    # The Beast's own clothes, its face panel
 
 
 def visible_body(objs):
