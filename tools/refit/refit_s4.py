@@ -370,6 +370,12 @@ for k_ in ("upper_leg.l", "upper_leg.r"):
         LEG_BONES |= {hmB[k_].name} | {b.name for b in hmB[k_].bone.children_recursive}
 
 
+FOOT_BONES = set()
+for k_ in ("foot.l", "foot.r"):
+    if k_ in hmB:
+        FOOT_BONES |= {hmB[k_].name} | {b.name for b in hmB[k_].bone.children_recursive}
+
+
 def dangling(g):
     """Per vertex, whether its author hung it mostly from bones that are no
     part of the body (skirt and strap chains): what swings on its own must
@@ -572,15 +578,20 @@ def _covered(outer_co, outer, inner_co, dirs, only=None):
     return st, dep, tri
 
 
-def unpoke(ob, inner, rounds=16, spread=0.05, most=0.04):
+def unpoke(ob, inner, rounds=16, spread=0.05, most=0.04, poses=COVER_POSES):
     """A little more room in the garment where the ones beneath come out
     through it in a pose: the push each place needs there is taken back to
     the rest shape and spread over the cloth round it. (Weights could not do
     it: in the armpit of a coat the ribs and the arm ask the same cloth to go
     opposite ways.) Keeps the best round that does not stretch the cloth more.
+    poses=("reposo",): at rest, what the original covered and has come out
+    (the layers were kept apart vertex by vertex: a coarse triangle of the
+    stocking still cut the shoe).
     Returns (points out before, after, largest move)."""
     from scipy.spatial import cKDTree
+    at_rest = poses == ("reposo",)
     reset(dst_arm)
+    reset(src_arm)
     rest = np.asarray(REFIT.world_coords(ctx, ob), dtype=float)
     bv0 = REFIT.body_bvh(ctx, dstB)
 
@@ -593,9 +604,17 @@ def unpoke(ob, inner, rounds=16, spread=0.05, most=0.04):
     covered = []
     for x in inner:
         xc = points(x)
-        st, _, _ = _covered(rest, ob, xc, _outward(xc, bv0))
+        st, dep, _ = _covered(rest, ob, xc, _outward(xc, bv0))
+        # out already at rest, but not in the original
+        src_x, src_o = bpy.data.objects[x["cd_refit_from"]], bpy.data.objects[ob["cd_refit_from"]]
+        back = np.nonzero((st == -1) & (dep < 0.04))[0]
+        if len(back):
+            so = points(src_x)
+            if len(so) == len(xc):
+                was, _, _ = _covered(np.asarray(REFIT.world_coords(ctx, src_o), dtype=float), src_o, so, _outward(so, bvhA), back)
+                st[back[was[back] == 1]] = 1
         # not the legs under a skirt: it cannot be made wide enough for a step
-        leg = np.array([sum(w for b, w in ws.items() if b in LEG_BONES) > 0.2 for ws in weight_table(x)])
+        leg = np.array([not at_rest and sum(w for b, w in ws.items() if b in LEG_BONES - FOOT_BONES) > 0.2 for ws in weight_table(x)])
         leg = np.r_[leg, [any(leg[v] for v in t.vertices) for t in x.data.loop_triangles]]
         covered.append(np.nonzero((st == 1) & ~leg)[0])
     e = edges_of(ob)
@@ -632,10 +651,11 @@ def unpoke(ob, inner, rounds=16, spread=0.05, most=0.04):
         move(total)
         reset(dst_arm)
         now = rest + total
-        l0 = np.linalg.norm(now[e[:, 0]] - now[e[:, 1]], axis=1)
+        l0 = rest if at_rest else now
+        l0 = np.linalg.norm(l0[e[:, 0]] - l0[e[:, 1]], axis=1)
         keep = l0 >= 1e-3
         need, n_out, p99, mx = np.zeros_like(rest), 0, 1.0, 1.0
-        for pn in COVER_POSES:
+        for pn in poses:
             pose(dst_arm, hmB, mB, pn)
             bv = REFIT.body_bvh(ctx, dstB)
             oc = np.asarray(REFIT.world_coords(ctx, ob))
@@ -647,9 +667,11 @@ def unpoke(ob, inner, rounds=16, spread=0.05, most=0.04):
                 xc = points(x)
                 dirs = _outward(xc, bv)
                 st, dep, tri = _covered(oc, ob, xc, dirs, cov)
-                for i in np.nonzero(st == -1)[0]:
+                # deeper than that is the far side of a shoe or a sleeve, seen
+                # through an opening, and pushing that wrecks it
+                for i in np.nonzero((st == -1) & (dep < (0.02 if at_rest else 0.05)))[0]:
                     # deep in the armpit nobody sees it
-                    if bv.ray_cast(Vector(xc[i]) + Vector(dirs[i]) * 0.01, Vector(dirs[i]), 0.4)[0] is not None:
+                    if bv.ray_cast(Vector(xc[i]) + Vector(dirs[i]) * 0.01, Vector(dirs[i]), 0.03 if at_rest else 0.4)[0] is not None:
                         continue
                     n_out += 1
                     for v in tris[tri[i]]:
@@ -765,6 +787,12 @@ for ob in made:
         log("  cruces al caminar: " + "  ".join("%s %s" % (v, r[1][-1][6:]) for v, r in res.items()))
     set_weights(ob, tables[gname][best])
     if inner:
+        # a shoe is too small for the spread a coat wants: tighter if it fails
+        for sp in (0.05, 0.02, 0.01):
+            n0, n1, big = unpoke(ob, [x for x, _ in inner], poses=("reposo",), spread=sp)
+            if n1 < 10:
+                break
+        log("  %s: at rest, %d points out -> %d (%.1f cm more room)" % (short(ob.name), n0, n1, big * 100))
         n0, n1, big = unpoke(ob, [x for x, _ in inner])
         log("  %s: the garments beneath come out through it at %d points of the poses -> %d (%.1f cm more room)" % (short(ob.name), n0, n1, big * 100))
     report["garments"][gname]["weights"] = best
