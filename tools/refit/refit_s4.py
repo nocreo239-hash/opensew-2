@@ -624,6 +624,13 @@ def unpoke(ob, inner, rounds=16, spread=0.05, most=0.04, poses=COVER_POSES):
             if len(so) == len(xc):
                 was, _, _ = _covered(np.asarray(REFIT.world_coords(ctx, src_o), dtype=float), src_o, so, _outward(so, bvhA), back)
                 st[back[was[back] == 1]] = 1
+        # out by a hair in the original too, in the middle of what it covers:
+        # its author's slip (Hanka's top through the shoulder of her jacket),
+        # not a collar meant to lie on top
+        slip = np.nonzero((st == -1) & (dep < 0.006))[0]
+        if len(slip):
+            near = cKDTree(xc)
+            st[[i for i in slip if np.mean(st[near.query_ball_point(xc[i], 0.04)] == 1) > 0.6]] = 1
         # not the legs under a skirt: it cannot be made wide enough for a step
         leg = np.array([not at_rest and not mine and sum(w for b, w in ws.items() if b in LEG_BONES - FOOT_BONES) > 0.2 for ws in weight_table(x)])
         leg = np.r_[leg, [any(leg[v] for v in t.vertices) for t in x.data.loop_triangles]]
@@ -727,6 +734,100 @@ def unpoke(ob, inner, rounds=16, spread=0.05, most=0.04, poses=COVER_POSES):
     return first, best[0], best[2]
 
 
+def untangle(ob, rounds=12):
+    """A garment's own layers back in order at rest: what its author had
+    under another part of it and has come out (the lining of the coat's
+    turned-up cuff, through the cuff). The two sides part, half each, along
+    the cloth and not across it. Returns (points out before, after)."""
+    reset(dst_arm)
+    reset(src_arm)
+    src = bpy.data.objects[ob["cd_refit_from"]]
+    me = ob.data
+    me.calc_loop_triangles()
+    tris = np.array([t.vertices[:] for t in me.loop_triangles])
+    rest = np.asarray(REFIT.world_coords(ctx, ob), dtype=float)
+    so = np.asarray(REFIT.world_coords(ctx, src), dtype=float)
+    if len(so) != len(rest):
+        return 0, 0
+    pts = lambda c: np.vstack([c, c[tris].mean(1)])
+    bv = REFIT.body_bvh(ctx, dstB)
+    p0 = pts(so)
+    was, _, _ = _covered(so, src, p0, _outward(p0, bvhA))
+    look = np.nonzero(was == 1)[0]
+    ids, _, nw = _welded(ob, rest)
+    # zips and buckles are all parts one under another: left alone
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    ed = ids[edges_of(ob)]
+    comp = connected_components(coo_matrix((np.ones(len(ed)), (ed[:, 0], ed[:, 1])), (nw, nw)), directed=False)[1][ids]
+    trim = np.zeros(len(rest), bool)
+    for c in range(comp.max() + 1):
+        if np.ptp(rest[comp == c], axis=0).max() < 0.15:
+            trim |= comp == c
+    trim_p = np.r_[trim, trim[tris[:, 0]]]
+    look = look[~trim_p[look]]
+    total = np.zeros_like(rest)
+    first = best = out0 = None
+    for r in range(rounds + 1):
+        p = pts(rest + total)
+        d = _outward(p, bv)
+        st, dep, tri = _covered(rest + total, ob, p, d, look)
+        out = [i for i in look if st[i] == -1 and dep[i] < 0.015 and not trim[tris[tri[i]][0]]]
+        if first is None:
+            first, out0 = len(out), out
+        if best is None or len(out) < best[0]:
+            best = (len(out), total.copy(), out)
+        if P.get("debug"):
+            print("UNT", r, len(out), "%.1f mm" % (np.linalg.norm(total, axis=1).max() * 1000))
+        if not out or first < 10:
+            break
+        need, n = np.zeros((nw, 3)), np.zeros(nw)
+        for i in out:
+            v = d[i] * (dep[i] + 0.004) * 0.5
+            for k in ([i] if i < len(rest) else tris[i - len(rest)]):
+                need[ids[k]] -= v
+                n[ids[k]] += 1
+            for k in tris[tri[i]]:
+                need[ids[k]] += v
+                n[ids[k]] += 1
+        total = total + (need / np.maximum(n, 1)[:, None])[ids]
+        total = REFIT.relax_move(rest, rest + total, me, 2, link=1e-4) - rest
+        m, c = np.zeros((nw, 3)), np.zeros(nw)
+        np.add.at(m, ids, total)
+        np.add.at(c, ids, 1)
+        total = (m / c[:, None])[ids]
+    if first < 10:
+        return first, first
+    # place by place: only where it did come apart, and is big enough to see
+    from scipy.spatial import cKDTree
+    q = pts(rest)
+    a0, a1 = q[out0], q[best[2]].reshape(-1, 3)
+    pairs = cKDTree(a0).sparse_distance_matrix(cKDTree(a0), 0.025)
+    lab = connected_components(pairs, directed=False)[1]
+    good, fixed = [], 0
+    for c in range(lab.max() + 1):
+        g = a0[lab == c]
+        left = int((cKDTree(g).query(a1, k=1)[0] < 0.015).sum()) if len(a1) else 0
+        if P.get("debug"):
+            print("UNT place", g.mean(0).round(3), len(g), "->", left)
+        if len(g) >= 8 and left <= 0.25 * len(g):
+            good.append(g)
+            fixed += len(g) - left
+    if not good:
+        return first, first
+    far = cKDTree(np.vstack(good)).query(rest, k=1)[0]
+    t = np.clip((far - 0.02) / 0.03, 0.0, 1.0)
+    best = (first - fixed, best[1] * (1 - t * t * (3 - 2 * t))[:, None])
+    local = best[1] @ np.array(ob.matrix_world.inverted())[:3, :3].T
+    for dat in [kb.data for kb in me.shape_keys.key_blocks] + [me.vertices] if me.shape_keys else [me.vertices]:
+        a = np.empty(len(rest) * 3)
+        dat.foreach_get("co", a)
+        dat.foreach_set("co", a + local.ravel())
+    me.update()
+    ctx.view_layer.update()
+    return first, best[0]
+
+
 for ob in made:
     gname = ob["cd_refit_from"]
     under = report["garments"][gname]["under"]
@@ -816,6 +917,9 @@ for ob in made:
         log("  %s: at rest, %d points out -> %d (%.1f cm more room)" % (short(ob.name), n0, n1, big * 100))
         n0, n1, big = unpoke(ob, [x for x, _ in inner])
         log("  %s: the garments beneath come out through it at %d points of the poses -> %d (%.1f cm more room)" % (short(ob.name), n0, n1, big * 100))
+    n0, n1 = untangle(ob)
+    if n0:
+        log("  %s: its own layers crossed at %d points -> %d" % (short(ob.name), n0, n1))
     report["garments"][gname]["weights"] = best
     log("weights %s: %s -> %s" % (gname, "  ".join("%s %.2f" % (v, r[0]) for v, r in res.items()), best))
     log("   %s (refit/original)" % ", ".join(res[best][1]))
