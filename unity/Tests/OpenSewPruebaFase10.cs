@@ -6,6 +6,8 @@
 // (una prenda reajustada no lo tiene), y se puede lanzar sin tocar Unity:
 //   Unity.exe -projectPath ... -executeMethod OpenSew.EditorTools.OpenSewPruebaFase10.Ejecutar -opensewQuit
 // (-opensewQuit cierra Unity al terminar). Resultado en Logs/opensew_fase10.txt.
+// Con OpenSewPruebaFase10.EjecutarConjuntos, los conjuntos completos puestos a la
+// vez: Logs/opensew_fase10_conjuntos.txt y capturas en Logs/fase10_conjuntos/.
 //
 // Lo que sigue es la cabecera de la prueba de la fase 9, de la que sale:
 // OpenSew - prueba de la Fase 10 en Unity: ropa ya hecha (de Booth) pasada de
@@ -62,7 +64,8 @@ namespace OpenSew.EditorTools
         // 5 importing Poiyomi, 6 importing The Beast
         const string K = "OpenSew.F10.";
         static readonly string Out = Path.Combine(Directory.GetCurrentDirectory(), "Logs");
-        static readonly string LogFile = Path.Combine(Out, "opensew_fase10.txt");
+        static bool Sets => SessionState.GetInt(K + "Sets", 0) == 1;
+        static string LogFile => Path.Combine(Out, Sets ? "opensew_fase10_conjuntos.txt" : "opensew_fase10.txt");
         static int frames;
 
         static int Step { get => SessionState.GetInt(K + "Step", 0); set => SessionState.SetInt(K + "Step", value); }
@@ -135,8 +138,14 @@ namespace OpenSew.EditorTools
         }
 
         /// <summary>For -executeMethod: waits for the editor to settle, then runs.</summary>
-        public static void Ejecutar()
+        public static void Ejecutar() => Launch(0);
+
+        /// <summary>The same, with whole outfits: all of a set's garments at once.</summary>
+        public static void EjecutarConjuntos() => Launch(1);
+
+        static void Launch(int sets)
         {
+            SessionState.SetInt(K + "Sets", sets);
             SessionState.SetInt(K + "Quit", Environment.GetCommandLineArgs().Contains("-opensewQuit") ? 1 : 0);
             // first let Unity import what was copied in and recompile: a forced
             // reload inside Play loses the test's state (seen on the first garment)
@@ -159,6 +168,11 @@ namespace OpenSew.EditorTools
         }
 
         [MenuItem("Tools/OpenSew/Prueba Fase 10")]
+        static void MenuStart() { SessionState.SetInt(K + "Sets", 0); Start(); }
+
+        [MenuItem("Tools/OpenSew/Prueba Fase 10 (conjuntos completos)")]
+        static void MenuSets() { SessionState.SetInt(K + "Sets", 1); Start(); }
+
         static void Start()
         {
             if (EditorApplication.isPlaying) { Debug.LogError("OpenSew: sal de Play antes de la prueba"); return; }
@@ -332,6 +346,7 @@ namespace OpenSew.EditorTools
         {
             if (Step != 3) return;            // already handled (reload and play event both call this)
             Step = 4;
+            if (Sets) { NextSet(); return; }
             try
             {
                 var list = Fbxs();
@@ -451,7 +466,17 @@ namespace OpenSew.EditorTools
                 if (phase == 0)
                 {
                     if (frames == 24) Prep();
+                    else if (frames == 30 && Sets) { shots = null; SetShots(); phase = shots != null ? 3 : 9; step = 0; }
                     else if (frames == 30) { Setup(); phase = cloth != null ? 1 : 9; step = 0; lastSample = -1; snapsDone = 0; }
+                    return;
+                }
+                if (phase == 3)
+                {
+                    // one pose, two seconds for PhysBones to settle and the skinning to catch up with
+                    // it (once a frame), then its pictures
+                    if (step % 2 == 0) { shots[step / 2].pose(); shotTime = Time.time; step++; }
+                    else if (Time.time >= shotTime + 2f) { shots[step / 2].snap(); step++; }
+                    if (step >= 2 * shots.Count) { Log("  capturas: " + shots.Count + " poses, 8 lados"); phase = 9; }
                     return;
                 }
                 // a fixed step, not the clock: in real time the coat, slow to
@@ -523,7 +548,7 @@ namespace OpenSew.EditorTools
             }
             foreach (var r in desc.GetComponentsInChildren<SkinnedMeshRenderer>(true))
             {
-                if (r.sharedMesh && r.sharedMesh.vertexCount == verts) continue;
+                if (r.sharedMesh && r.sharedMesh.vertexCount == verts || r.name.StartsWith("Refit_")) continue;
                 if (Hidden(r.name)) { r.enabled = false; r.gameObject.SetActive(false); continue; }   // VRCFury turned The Beast's Outfit back on
                 if (r.sharedMesh)
                     for (int k = 0; k < r.sharedMesh.blendShapeCount; k++)
@@ -691,6 +716,116 @@ namespace OpenSew.EditorTools
             edgeLen = edgeA.Select((a, k) => (clothRest[a] - clothRest[edgeB[k]]).magnitude).ToArray();
             ResetWorst();
             Snap("1_reposo_frente", 0); Snap("1_reposo_tres_cuartos", 40); Snap("1_reposo_espalda", 180);
+        }
+
+        // ------------------------------------------------------- whole outfits
+
+        // inside out
+        static readonly string[][] Outfits =
+        {
+            new[] { "Hanka", "Ring", "Tops", "Pants", "Jacket", "Boots", "Belt", "Coat" },
+            new[] { "Manuka", "Stocking", "Shirt", "Tie", "Shorts", "Shoes", "Apron" },
+        };
+        // garment k's flat colour; white is everything else of the avatar
+        static readonly Color32[] Flat =
+        {
+            new Color32(255, 0, 0, 255), new Color32(0, 0, 255, 255), new Color32(255, 255, 0, 255), new Color32(0, 255, 0, 255),
+            new Color32(0, 255, 255, 255), new Color32(255, 0, 255, 255), new Color32(128, 128, 128, 255),
+        };
+
+        static List<(Action pose, Action snap)> shots; static float shotTime;
+
+        static void NextSet()
+        {
+            try
+            {
+                int i = SessionState.GetInt(K + "Idx", -1) + 1;
+                SessionState.SetInt(K + "Idx", i);
+                if (i >= Outfits.Length) { Finish(Outfits.Length + " conjuntos"); return; }
+                var set = Outfits[i];
+                Log("---- conjunto de " + set[0]);
+                var src = AvatarSource("TheBeast");
+                var avatar = src != null ? PlaceAvatar(src) : null;
+                Check(avatar != null, "The Beast en la escena");
+                if (avatar == null) { Skip(); return; }
+                var names = new List<string>();
+                foreach (var g in set.Skip(1))
+                {
+                    var model = AssetDatabase.LoadAssetAtPath<GameObject>(Dir + "/TheBeast_Refit" + g + ".fbx");
+                    string report = "";
+                    var outfit = model ? OutfitInstaller.Install(avatar, model, true, true, out report) : null;
+                    var r = outfit ? outfit.GetComponentInChildren<SkinnedMeshRenderer>(true) : null;
+                    Check(r != null, g + (r ? " instalada (" + r.name + ")" : " sin instalar " + report));
+                    names.Add(r ? r.name : "");
+                }
+                SessionState.SetString(K + "Name", set[0]);
+                SessionState.SetString(K + "Parts", string.Join("|", names));
+                SessionState.SetInt(K + "Verts", -1);
+                AssetDatabase.SaveAssets();
+                Directory.CreateDirectory(Dir + "/Escenas");
+                EditorSceneManager.SaveScene(avatar.scene, Dir + "/Escenas/Conjunto_" + set[0] + ".unity");
+                Step = 2;
+                EditorApplication.EnterPlaymode();
+            }
+            catch (Exception e) { Log("EXCEPCION: " + e); SessionState.SetInt(K + "Fails", SessionState.GetInt(K + "Fails", 0) + 1); Skip(); }
+        }
+
+        /// <summary>The outfit on and in Play: pictures of it in five poses, and
+        /// the same with each garment in one flat colour, where a garment coming
+        /// out through another shows as an island (tools/refit/islands.py).</summary>
+        static void SetShots()
+        {
+            garment = SessionState.GetString(K + "Name", "conjunto");
+            var desc = UnityEngine.Object.FindObjectsOfType<Component>().FirstOrDefault(c => c != null && c.GetType().Name == "VRCAvatarDescriptor");
+            Check(desc != null, "avatar en Play");
+            if (desc == null) return;
+            root = desc.transform; anim = root.GetComponent<Animator>();
+            anim.enabled = false;
+            var hips = anim.GetBoneTransform(HumanBodyBones.Hips);
+            var all = root.GetComponentsInChildren<Renderer>(true);
+            var parts = SessionState.GetString(K + "Parts", "").Split('|').Select(n => all.FirstOrDefault(r => r.name == n) as SkinnedMeshRenderer).ToArray();
+            for (int k = 0; k < parts.Length; k++)
+            {
+                var r = parts[k];
+                Check(r != null && r.enabled && r.gameObject.activeInHierarchy && r.bones.All(b => b && b.IsChildOf(hips) && !b.name.EndsWith("_OpenSew")),
+                      "puesta y con los huesos del avatar: " + SessionState.GetString(K + "Parts", "").Split('|')[k]);
+            }
+            poseBones = new[] { HumanBodyBones.LeftUpperLeg, HumanBodyBones.RightUpperLeg, HumanBodyBones.LeftLowerLeg,
+                                HumanBodyBones.RightLowerLeg, HumanBodyBones.LeftUpperArm, HumanBodyBones.RightUpperArm,
+                                HumanBodyBones.LeftLowerArm, HumanBodyBones.RightLowerArm }.Select(anim.GetBoneTransform).ToArray();
+            restLocal = poseBones.Select(b => b.localRotation).ToArray();
+            downL = ArmDown(poseBones[4], poseBones[6]);
+            downR = ArmDown(poseBones[5], poseBones[7]);
+
+            var sh = ShaderUtil.CreateShaderAsset("Shader \"Hidden/OpenSewPlano\" { Properties { _C (\"C\", Vector) = (1,1,1,1) } SubShader { Pass { Cull Off ZWrite On ZTest LEqual CGPROGRAM\n#pragma vertex vert\n#pragma fragment frag\n#include \"UnityCG.cginc\"\nfloat4 _C;\nfloat4 vert(float4 v : POSITION) : SV_POSITION { return UnityObjectToClipPos(v); }\nfloat4 frag() : SV_Target { return _C; }\nENDCG } } }");
+            Func<Color32, Material> flatMat = c => { var m = new Material(sh); m.SetVector("_C", new Vector4(c.r / 255f, c.g / 255f, c.b / 255f, 1f)); return m; };
+            var drawn = all.Where(r => r.enabled && r.gameObject.activeInHierarchy).ToArray();
+            var before = drawn.Select(r => r.sharedMaterials).ToArray();
+            var white = flatMat(new Color32(255, 255, 255, 255));
+            var flat = drawn.Select(r => { int k = Array.IndexOf(parts, r); var m = k >= 0 ? flatMat(Flat[k]) : white; return r.sharedMaterials.Select(_ => m).ToArray(); }).ToArray();
+            Action<Material[][]> wear = ms => { for (int i = 0; i < drawn.Length; i++) { drawn[i].SetPropertyBlock(null); drawn[i].sharedMaterials = ms[i]; } };
+
+            var poses = new (string, Action)[]
+            {
+                ("1_reposo", () => Pose(0.0, 0f)), ("2_paso_a", () => Pose(0.25, 0f)), ("3_paso_b", () => Pose(0.75, 0f)),
+                ("4_brazos_arriba", () => Pose(-1, 70f)),
+                ("5_sentado", () =>
+                {
+                    Pose(0.0, 0f);
+                    Turn(poseBones[0], -85f, root.right); Turn(poseBones[1], -85f, root.right);
+                    Turn(poseBones[2], 80f, root.right); Turn(poseBones[3], 80f, root.right);
+                }),
+            };
+            shots = poses.Select(p => (p.Item2, (Action)(() =>
+            {
+                for (int yaw = 0; yaw < 360; yaw += 45)
+                {
+                    Snap(p.Item1 + "_" + yaw.ToString("000"), yaw);
+                    wear(flat);
+                    Snap(p.Item1 + "_" + yaw.ToString("000") + "_plano", yaw, true);
+                    wear(before);
+                }
+            }))).ToList();
         }
 
         static float ArmDown(Transform upper, Transform lower)
@@ -925,9 +1060,9 @@ namespace OpenSew.EditorTools
             }
         }
 
-        static void Snap(string tag, float yaw)
+        static void Snap(string tag, float yaw, bool flat = false)
         {
-            var dir = Path.Combine(Out, "fase10"); Directory.CreateDirectory(dir);
+            var dir = Path.Combine(Out, Sets ? "fase10_conjuntos" : "fase10"); Directory.CreateDirectory(dir);
             var hips = anim.GetBoneTransform(HumanBodyBones.Hips);
             var head = anim.GetBoneTransform(HumanBodyBones.Head);
             var center = Vector3.Lerp(hips.position, head.position, 0.25f);
@@ -935,7 +1070,10 @@ namespace OpenSew.EditorTools
             float h = head.position.y - root.position.y + 0.30f;
             var go = new GameObject("OpenSewCam10"); var cam = go.AddComponent<Camera>();
             cam.clearFlags = CameraClearFlags.SolidColor; cam.backgroundColor = new Color(0.32f, 0.33f, 0.36f); cam.fieldOfView = 30f;
-            var rt = new RenderTexture(768, 1152, 24); cam.targetTexture = rt;
+            // flat: the colours come out exactly as the shader gives them
+            if (flat) { cam.backgroundColor = Color.black; cam.allowHDR = false; cam.allowMSAA = false; }
+            var rt = flat ? new RenderTexture(1024, 1536, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) : new RenderTexture(768, 1152, 24);
+            cam.targetTexture = rt;
             float dist = h * 0.5f / Mathf.Tan(15f * Mathf.Deg2Rad) * 1.15f;
             go.transform.position = center + Quaternion.AngleAxis(yaw, Vector3.up) * root.forward * dist;
             go.transform.LookAt(center);
