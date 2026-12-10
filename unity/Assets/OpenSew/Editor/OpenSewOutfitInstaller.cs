@@ -281,6 +281,9 @@ namespace OpenSew.EditorTools
                 if (changed) r.sharedMaterials = mats;
             }
 
+            // 2b. the outfit in the pose the avatar stands in
+            PoseLikeAvatar(avatarRoot, inst, log);
+
             // 3. Modular Avatar's own Setup Outfit
             var setup = SetupOutfitMethod();
             if (setup != null)
@@ -313,6 +316,57 @@ namespace OpenSew.EditorTools
             report = string.Join("\n", log);
             Debug.Log("[OpenSew] " + report.Replace("\n", " | "));
             return inst;
+        }
+
+        /// <summary>The outfit's bones where the avatar's are. The outfit comes in
+        /// the pose the avatar's body was bound in, but the avatar may stand in
+        /// the scene in another (The Beast: left knee a little bent, the ankle
+        /// 2.6 cm back), and Merge Armature keeps for good whatever offset it
+        /// finds between the two: his left heel came out of the boot.</summary>
+        static void PoseLikeAvatar(GameObject avatarRoot, GameObject outfit, List<string> log)
+        {
+            // the way each avatar bone has gone from where its mesh was bound
+            var gone = new Dictionary<string, Matrix4x4>();
+            foreach (var r in avatarRoot.GetComponentsInChildren<SkinnedMeshRenderer>(true)
+                         .Where(r => r.sharedMesh != null && !r.transform.IsChildOf(outfit.transform))
+                         .OrderByDescending(r => r.name.ToLowerInvariant().Contains("body") ? 1 : 0).ThenByDescending(r => r.bones.Length))
+            {
+                var bind = r.sharedMesh.bindposes;
+                var bones = r.bones;
+                if (bind.Length != bones.Length) continue;
+                for (int i = 0; i < bones.Length; i++)
+                {
+                    if (bones[i] == null || gone.ContainsKey(bones[i].name)) continue;
+                    // another garment installed before brings bones of its own
+                    if (bones[i].name.EndsWith("_OpenSew")) continue;
+                    gone[bones[i].name] = bones[i].localToWorldMatrix * bind[i] * r.transform.worldToLocalMatrix;
+                }
+            }
+            var todo = new List<(Transform bone, Vector3 pos, Quaternion rot, float off)>();
+            foreach (var b in outfit.GetComponentsInChildren<Transform>(true))
+            {
+                for (int k = b.name.LastIndexOf('_'); k > 0; k = b.name.LastIndexOf('_', k - 1))
+                {
+                    if (!gone.TryGetValue(b.name.Substring(0, k), out var m)) continue;
+                    Vector3 pos = m.MultiplyPoint3x4(b.position);
+                    todo.Add((b, pos, m.rotation * b.rotation, Vector3.Distance(pos, b.position)));
+                    break;
+                }
+            }
+            if (todo.Count == 0) return;
+            float worst = todo.Max(t => t.off);
+            float turn = todo.Max(t => Quaternion.Angle(t.rot, t.bone.rotation));
+            if (worst < 0.0005f && turn < 0.2f) return;
+            // a mesh bound somewhere else altogether says nothing about the pose
+            if (todo.OrderBy(t => t.off).ElementAt(todo.Count / 2).off > 0.3f)
+            { log.Add("No se pudo comparar la postura del avatar con la de la prenda: se deja como viene."); return; }
+            foreach (var t in todo)      // parents come before their children
+            {
+                t.bone.rotation = t.rot;
+                t.bone.position = t.pos;
+            }
+            log.Add("El avatar no está en su postura original: la prenda se ha puesto en la suya (hasta "
+                    + (worst * 100f).ToString("0.0") + " cm).");
         }
 
         /// <summary>The colours of the menu: gothic first. "Original" keeps the
