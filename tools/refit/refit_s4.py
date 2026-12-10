@@ -140,13 +140,7 @@ def smooth_weights(ob, table, iters=6, a=0.5, keep=4):
         np.add.at(acc, e[:, 1], W[e[:, 0]])
         has = deg > 0
         W[has] = (1 - a) * W[has] + a * acc[has] / deg[has, None]
-    out = []
-    for row in W:
-        top = np.argsort(row)[::-1][:keep]
-        top = [k for k in top if row[k] > 1e-3]
-        s = sum(row[k] for k in top) or 1.0
-        out.append({names[k]: float(row[k] / s) for k in top})
-    return out
+    return _as_table(W, names, keep)
 
 
 def remap_weights(orig, robust):
@@ -320,18 +314,25 @@ def zone_smooth(ob, table, bad, sigma, radius, keep=4):
 
 
 def _as_table(W, names, keep=4):
+    """The `keep` strongest bones of each row. What the next one has is taken
+    off all of them, so a bone fades out before it is dropped: cut short, two
+    vertices 2 mm apart in the crotch of shorts kept one leg each."""
     res = []
     for row in W:
-        top = [k for k in np.argsort(row)[::-1][:keep] if row[k] > 1e-3]
+        o = np.argsort(row)[::-1]
+        if len(o) > keep:
+            row = np.maximum(row - row[o[keep]], 0.0) if row[o[0]] - row[o[keep]] > 1e-3 else row
+        top = [k for k in o[:keep] if row[k] > 1e-3]
         t = sum(row[k] for k in top) or 1.0
         res.append({names[k]: float(row[k] / t) for k in top})
     return res
 
 
-def layer_weights(ob, table, inner, near=0.03, far=0.12):
+def layer_weights(ob, table, inner, near=0.03, far=0.12, legs=False):
     """The table drawn toward the weights of whatever lies right under each
     vertex (a garment or the skin): layers that bend alike do not cross. Full
-    within `near`, none beyond `far`: the loose part of a coat keeps its own."""
+    within `near`, none beyond `far`: the loose part of a coat keeps its own.
+    Nor does a skirt take the legs', unless `legs`: shorts are to."""
     from mathutils.kdtree import KDTree
     pts, tabs = [], []
     for x in inner:
@@ -355,7 +356,7 @@ def layer_weights(ob, table, inner, near=0.03, far=0.12):
                     if b in deformB:
                         mix[b] = mix.get(b, 0.0) + k * w
                         tot += k * w
-            if tot > 0:
+            if tot > 0 and not legs:
                 m *= max(0.0, 1.0 - 2.0 * sum(w for b, w in mix.items() if b in LEG_BONES) / tot)
         if tot <= 0:
             out.append(dict(ws))
@@ -383,6 +384,15 @@ def dangling(g):
     # twist bones are the arm's, whatever the humanoid map leaves out
     own = lambda b: b not in part_of_A and "twist" not in b.lower()
     return [sum(w for b, w in ws.items() if own(b)) > 0.5 for ws in weight_table(g)]
+
+
+def on_legs(gname):
+    """Shorts or trousers: worn close, and their author hung a good part of
+    them from the legs."""
+    legs = {k for k in bone_by_part if k.startswith(("upper_leg", "lower_leg"))}
+    t = weight_table(bpy.data.objects[gname])
+    n = sum(sum(w for b, w in ws.items() if part_of(b) in legs) > 0.3 for ws in t)
+    return gap0[gname] < 0.015 and n > 0.15 * len(t)
 
 
 def islands_follow(ob, table, size=0.06, reach=0.03):
@@ -601,6 +611,7 @@ def unpoke(ob, inner, rounds=16, spread=0.05, most=0.04, poses=COVER_POSES):
         x.data.calc_loop_triangles()
         return np.vstack([c, [c[list(t.vertices)].mean(0) for t in x.data.loop_triangles]])
 
+    mine = on_legs(ob["cd_refit_from"])
     covered = []
     for x in inner:
         xc = points(x)
@@ -614,7 +625,7 @@ def unpoke(ob, inner, rounds=16, spread=0.05, most=0.04, poses=COVER_POSES):
                 was, _, _ = _covered(np.asarray(REFIT.world_coords(ctx, src_o), dtype=float), src_o, so, _outward(so, bvhA), back)
                 st[back[was[back] == 1]] = 1
         # not the legs under a skirt: it cannot be made wide enough for a step
-        leg = np.array([not at_rest and sum(w for b, w in ws.items() if b in LEG_BONES - FOOT_BONES) > 0.2 for ws in weight_table(x)])
+        leg = np.array([not at_rest and not mine and sum(w for b, w in ws.items() if b in LEG_BONES - FOOT_BONES) > 0.2 for ws in weight_table(x)])
         leg = np.r_[leg, [any(leg[v] for v in t.vertices) for t in x.data.loop_triangles]]
         covered.append(np.nonzero((st == 1) & ~leg)[0])
     e = edges_of(ob)
@@ -687,7 +698,8 @@ def unpoke(ob, inner, rounds=16, spread=0.05, most=0.04, poses=COVER_POSES):
             print("UNP", r, n_out, "p99 %.2f max %.2f mueve %.1f cm" % (p99, mx, big * 100))
         if first is None:
             first, limit = n_out, (max(p99 + 0.05, 1.5), max(mx, 3.0))
-        if best is None or (n_out < best[0] and p99 <= limit[0] and mx <= limit[1]):
+        # a centimetre more room for a handful of points is not worth it
+        if best is None or (n_out < best[0] - 0.05 * first * (not at_rest) and p99 <= limit[0] and mx <= limit[1]):
             best = (n_out, total.copy(), big)
         src = np.nonzero((need ** 2).sum(1))[0]
         if not len(src) or first < 10:      # a point or two is not worth bending a buckle
@@ -758,6 +770,8 @@ for ob in made:
         # weights The Beast's coat followed the arm there and the jacket,
         # which follows the chest, came out through it
         extra["capa_autor"] = layer_weights(ob, tables[gname]["author_suave"], [x for x, _ in inner] + [dst_body])
+        if on_legs(gname):
+            extra["piernas"] = layer_weights(ob, base, [x for x, _ in inner] + [dst_body], legs=True)
     dang = dangling(bpy.data.objects[gname])
     if sum(dang) > 0.05 * len(dang):
         log("  %s: %d of %d vertices hang from bones of their own" % (short(ob.name), sum(dang), len(dang)))
@@ -783,6 +797,13 @@ for ob in made:
             res[v][1].append("cruza %d" % sum(layer_inside(c_, REFIT.world_coords(ctx, x), x, bv, mk) for x, mk in inner))
             reset(dst_arm)
     best = min(res, key=lambda v: res[v][0])
+    # shorts that score about as well with the thighs' own weights: their hems
+    # keep to the legs, where the blurred ones let the stocking cut through
+    leg_v = [v for v in res if v.startswith("piernas")]
+    if leg_v:
+        lv = min(leg_v, key=lambda v: res[v][0])
+        if res[lv][0] <= 1.1 * res[best][0]:
+            best = lv
     if inner:
         log("  cruces al caminar: " + "  ".join("%s %s" % (v, r[1][-1][6:]) for v, r in res.items()))
     set_weights(ob, tables[gname][best])
