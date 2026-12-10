@@ -465,9 +465,13 @@ namespace OpenSew.EditorTools
             {
                 if (phase == 0)
                 {
-                    if (frames == 24) Prep();
-                    else if (frames == 30 && Sets) { shots = null; SetShots(); phase = shots != null ? 3 : 9; step = 0; }
-                    else if (frames == 30) { Setup(); phase = cloth != null ? 1 : 9; step = 0; lastSample = -1; snapsDone = 0; }
+                    if (frames == 24) { Prep(); shotTime = Time.time; }
+                    // Prep moves the avatar more than a metre at once: the chest's
+                    // PhysBones are still bouncing for a while, and a rest pose
+                    // measured then showed up as stretch of the cloth later
+                    else if (frames < 30 || Time.time < shotTime + 2f) return;
+                    else if (Sets) { shots = null; SetShots(); phase = shots != null ? 3 : 9; step = 0; }
+                    else { Setup(); phase = cloth != null ? 1 : 9; step = 0; lastSample = -1; snapsDone = 0; }
                     return;
                 }
                 if (phase == 3)
